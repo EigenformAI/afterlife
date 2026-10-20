@@ -292,6 +292,12 @@ def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
         raise CliError("training runs on the operator's worker; use `afterlife train --request`", EXIT_INPUT)
     if not config.operator.training_enabled:
         raise CliError("training is disabled by the operator", EXIT_REFUSED)
+    pending = [r["request_id"] for r in store.requests() if r["status"] == "pending"]
+    if len(pending) >= config.operator.max_pending_requests:
+        raise CliError(
+            f"{len(pending)} requests already waiting (operator limit {config.operator.max_pending_requests}); "
+            "wait for the worker or check `afterlife status`", EXIT_REFUSED, pending=pending,
+        )
     request_id = new_id("req")
     ts = build_training_set(store, config, split_seed=request_id)
     if not ts["train"]:
@@ -437,11 +443,15 @@ def cmd_serve_cmd(args: argparse.Namespace) -> dict[str, Any]:
     store = _store(args)
     config = store.config()
     active = store.active()
-    cmd = ["vllm", "serve", config.serve_model, "--max-model-len", str(config.max_seq_length)]
+    cmd = ["vllm", "serve", config.serve_model, "--max-model-len", str(config.serve_max_model_len)]
+    # The agent always talks to model "afterlife": the adapter when one is
+    # active, otherwise the base model under the same name.
     if active.get("run_id"):
-        cmd += ["--enable-lora", "--max-lora-rank", "64",
+        cmd += ["--served-model-name", "afterlife-base", "--enable-lora", "--max-lora-rank", "64",
                 "--lora-modules", f"afterlife={store.root / 'active-adapter'}"]
-    return {"command": cmd, "model_name": "afterlife" if active.get("run_id") else config.serve_model,
+    else:
+        cmd += ["--served-model-name", "afterlife"]
+    return {"command": cmd, "model_name": "afterlife", "active_run": active.get("run_id"),
             "shell": " ".join(cmd)}
 
 
@@ -601,6 +611,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         code = EXIT_ERROR
         payload = {"ok": False, "error": str(exc)}
+    except Exception as exc:  # e.g. a corrupt log line: still a structured error, not a traceback
+        code = EXIT_ERROR
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
     elif payload["ok"]:

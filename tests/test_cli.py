@@ -239,3 +239,42 @@ def test_json_flag_before_subcommand(home, capsys):
 def test_skill_is_packaged(home, cli):
     code, out = cli("skill")
     assert code == 0 and out["skill"].startswith("---\nname: afterlife")
+
+
+def test_corrupt_store_gives_a_json_error_not_a_traceback(home, cli):
+    (home / "experiences.jsonl").write_text("{not json\n")
+    code, out = cli("list")
+    assert code == 1 and out["ok"] is False and "corrupt JSONL line" in out["error"]
+
+
+def test_pending_queue_is_limited(home, cli, write_json):
+    cli("nominate", "--file", write_json(experience("a")))
+    for _ in range(3):
+        assert cli("train", "--request", "--method", "asft")[0] == 0
+    code, out = cli("train", "--request", "--method", "asft")
+    assert code == 3 and len(out["pending"]) == 3
+
+
+def test_worker_fails_requests_abandoned_by_a_dead_worker(home, cli, write_json):
+    cli("nominate", "--file", write_json(experience("a")))
+    cli("train", "--request", "--method", "asft")
+    store = Store(home)
+    [request] = store.requests()
+    request["status"] = "running"
+    store.save_request(request)
+    code, out = cli("worker", "--dry-run")
+    assert code == 0 and out["processed"][0]["ok"] is False
+    assert "worker stopped" in out["processed"][0]["error"]
+    assert Store(home).requests()[0]["status"] == "failed"
+
+
+def test_serve_name_is_stable(home, cli):
+    _, out = cli("serve-cmd")
+    assert out["model_name"] == "afterlife"
+    assert out["command"][out["command"].index("--served-model-name") + 1] == "afterlife"
+    assert out["command"][out["command"].index("--max-model-len") + 1] == "16384"
+    _fake_ready_run(home, "run-a", "2026-01-01T00:00:00Z")
+    cli("activate", "--run", "run-a")
+    _, out = cli("serve-cmd")
+    assert out["model_name"] == "afterlife" and "afterlife-base" in out["command"]
+    assert any(a.startswith("afterlife=") for a in out["command"])

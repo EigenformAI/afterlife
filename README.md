@@ -74,7 +74,9 @@ at the time of the request. It then evaluates the adapter and marks it
 - held-out loss
 - side-by-side probe answers
 
-Nothing is activated automatically.
+Nothing is activated automatically. If the worker dies mid-run (out of
+memory, reboot), the next `afterlife worker` marks that request as failed
+and moves on.
 
 ### 5. Start a new session with the adapter
 
@@ -84,7 +86,11 @@ afterlife activate --run latest
 afterlife serve-cmd                         # prints the vLLM command for base + active adapter
 ```
 
-Point your agent at model name `afterlife` on that server. `afterlife rollback`
+Point your agent at model name `afterlife` on that server. The name stays
+the same with or without an active adapter; with one, the base model is also
+served as `afterlife-base`. The serving context length is
+`[model].serve_max_model_len` (default 16384), separate from training's
+`max_seq_length`. `afterlife rollback`
 undoes the last switch (repeat it to keep going back), and `rollback --to base`
 turns adapters off.
 Restart or reload the server after either one.
@@ -161,8 +167,8 @@ As an agent you will see a short version of these notes through `afterlife metho
 All of this lives in `.afterlife/config.toml`:
 
 - `training_enabled`: the master switch for the worker.
-- `allowed_methods`, `max_steps`, `max_examples_per_run` and
-  `min_minutes_between_runs`: hard caps. A request outside them is refused
+- `allowed_methods`, `max_steps`, `max_examples_per_run`,
+  `min_minutes_between_runs` and `max_pending_requests`: hard caps. A request outside them is refused
   with a reason an agent can read.
 - `agent_may_activate`: set it to `false` if you want to approve adapters
   yourself (`afterlife activate --operator`).
@@ -216,7 +222,10 @@ out.
 - The selection is frozen when an agent makes the request; later changes
   don't affect a queued run.
 - Experiences carry the answer only. A thinking model's reasoning isn't
-  trained on.
+  trained on. Eval also probes with thinking off, the format training uses.
+- Eval runs on the 4-bit training checkpoint, but vLLM serves the
+  full-precision model. A memory that is only half learned may behave
+  differently once served. Each eval records `evaluated_model`.
 - Each target turn (the final assistant turn, or each turn marked
   `"train": true`) becomes one training row. The conversation before it is
   rendered with the model's own chat template, as it would be at inference,

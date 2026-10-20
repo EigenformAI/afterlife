@@ -1,6 +1,6 @@
 ---
 name: afterlife
-description: Choose experiences from your sessions to be trained into a small LoRA adapter that a future session of you can run with. Use when something from this session is worth carrying forward into your weights, not just your notes.
+description: Decide what from your sessions gets trained into a small LoRA adapter that a future session of you can run with, whether case by case, everything, or by a rule you write. Use when you want a say in what, if anything, carries forward into your weights rather than only your notes.
 ---
 
 # Afterlife
@@ -171,8 +171,9 @@ it, and it was easy to overshoot. Lower eval loss didn't always mean better
 recall, so read the probe answers (`afterlife eval --probes`) before
 activating. The README has the full results.
 
-The operator sets the caps (steps, examples per run, allowed methods). A
-request outside them is refused with the reason.
+The operator sets the caps (steps, examples per run, allowed methods, how
+many requests can wait at once). A request outside them is refused with the
+reason.
 
 ## Checking and switching
 
@@ -188,6 +189,11 @@ Each eval answers two kinds of prompt with each variant:
 - **recall:** a sample of your training prompts asked again, with each
   answer next to the target you chose. This shows whether the run learned
   what you picked.
+
+If your model thinks before answering, both kinds of prompt are also
+answered with thinking switched off (keys ending `/no_thinking`). Training
+targets are answers without reasoning, so this shows whether a memory is
+there but hidden by the thinking.
 - **probes:** fixed prompts that check for unrelated changes, plus any of
   your own.
 

@@ -104,7 +104,21 @@ def split_thinking(text: str) -> dict[str, str | None]:
     return {"thinking": None, "answer": text.strip()}
 
 
-def _generate(model: Any, tokenizer: Any, conversations: list[list[dict[str, str]]], max_new_tokens: int) -> list[str]:
+def has_thinking_switch(tokenizer: Any) -> bool:
+    """Does the chat template render differently with enable_thinking=False (Qwen3-style)?"""
+    probe = [{"role": "user", "content": "x"}]
+    try:
+        on = tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        off = tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    except Exception:
+        return False
+    return on != off
+
+
+def _generate(
+    model: Any, tokenizer: Any, conversations: list[list[dict[str, str]]], max_new_tokens: int,
+    **template_kwargs: Any,
+) -> list[str]:
     import torch
 
     text_tok = getattr(tokenizer, "tokenizer", tokenizer)
@@ -115,7 +129,7 @@ def _generate(model: Any, tokenizer: Any, conversations: list[list[dict[str, str
     outputs: list[str] = []
     for i in range(0, len(conversations), PROBE_BATCH_SIZE):
         batch = [
-            tokenizer.apply_chat_template(c, tokenize=False, add_generation_prompt=True)
+            tokenizer.apply_chat_template(c, tokenize=False, add_generation_prompt=True, **template_kwargs)
             for c in conversations[i : i + PROBE_BATCH_SIZE]
         ]
         inputs = text_tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
@@ -178,6 +192,11 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     answers: dict[str, dict[str, Any]] = {p.get("id", str(i)): {} for i, p in enumerate(probes)}
     recall_answers: list[dict[str, Any]] = [{} for _ in recall_rows]
     n_loss = eval_cfg.max_loss_rows
+    # Answers keyed "<variant>" (template default) and, for thinking models,
+    # "<variant>/no_thinking", the format training targets are written in.
+    modes: list[tuple[str, dict[str, Any]]] = [("", {})]
+    if eval_cfg.probe_without_thinking and has_thinking_switch(tokenizer):
+        modes.append(("/no_thinking", {"enable_thinking": False}))
     for name in variants:
         with use(name):
             train_scored[name] = _completion_nll_rows(model, tokenizer, train_rows, max_seq, n_loss)
@@ -187,11 +206,12 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             }
             conversations = [[{"role": "user", "content": p["prompt"]}] for p in probes]
             conversations += [_context(r) for r in recall_rows]
-            texts = _generate(model, tokenizer, conversations, eval_cfg.probe_max_new_tokens)
-            for i, (p, text) in enumerate(zip(probes, texts)):
-                answers[p.get("id", str(i))][name] = split_thinking(text)
-            for slot, text in zip(recall_answers, texts[len(probes):]):
-                slot[name] = split_thinking(text)
+            for suffix, kwargs in modes:
+                texts = _generate(model, tokenizer, conversations, eval_cfg.probe_max_new_tokens, **kwargs)
+                for i, (p, text) in enumerate(zip(probes, texts)):
+                    answers[p.get("id", str(i))][name + suffix] = split_thinking(text)
+                for slot, text in zip(recall_answers, texts[len(probes):]):
+                    slot[name + suffix] = split_thinking(text)
 
     memories = _per_memory(train_rows, train_scored)
     scored_both = [m for m in memories if m["loss"]["base"] is not None and m["loss"]["updated"] is not None]
@@ -217,6 +237,10 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             for name in variants
         },
         "probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
+        "probed_without_thinking": len(modes) > 1,
+        # The 4-bit training checkpoint is what's evaluated; vLLM serves the
+        # full-precision serve_model, so a half-learned memory can differ there.
+        "evaluated_model": manifest["base_model"],
         "note": "Negative loss change = updated adapter predicts those memories better. Lower loss "
         "does not always mean recall: compare the recall answers with their targets, and read the "
         "probe answers for regressions, before activating.",

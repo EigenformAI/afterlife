@@ -198,6 +198,24 @@ def process_request(store: Store, request: dict[str, Any], *, dry_run: bool = Fa
     return manifest
 
 
+def _fail_abandoned(store: Store) -> list[dict[str, Any]]:
+    """Mark requests left mid-flight by a worker that died (OOM, reboot) as failed.
+
+    Only called while holding the worker lock, so no live worker owns them.
+    """
+    out = []
+    for request in store.requests():
+        if request["status"] not in ("preparing", "running"):
+            continue
+        error = f"worker stopped while {request['status']} (killed, out of memory or rebooted?)"
+        run_id = request.get("run_id")
+        if run_id and (store.run_dir(run_id) / "manifest.json").exists():
+            _update_manifest(store, store.run_dir(run_id), status="failed", error=error)
+        _set_request(store, request, "failed", error=error)
+        out.append({"request_id": request["request_id"], "ok": False, "error": error})
+    return out
+
+
 def run_pending(store: Store, *, once: bool = True, dry_run: bool = False, poll_seconds: int = 30) -> list[dict[str, Any]]:
     """Process pending requests oldest first. One worker at a time per store."""
     results = []
@@ -206,6 +224,7 @@ def run_pending(store: Store, *, once: bool = True, dry_run: bool = False, poll_
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise WorkerError("another worker is already running on this store") from exc
+        results += _fail_abandoned(store)
         while True:
             pending = [r for r in store.requests() if r["status"] == "pending"]
             for request in pending:

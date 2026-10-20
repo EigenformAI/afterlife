@@ -17,3 +17,17 @@ def test_per_memory_ignores_rows_past_the_scored_limit():
 
 def test_mean_of_nothing_is_none():
     assert _mean([None]) is None and _mean([]) is None
+
+
+def test_thinking_switch_detection():
+    from afterlife.evaluator import has_thinking_switch
+
+    class Thinking:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking=True):
+            return "<asst>" + ("" if enable_thinking else "<think></think>")
+
+    class Plain:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, **_):
+            return "<asst>"
+
+    assert has_thinking_switch(Thinking()) and not has_thinking_switch(Plain())

@@ -31,6 +31,9 @@ base_model = "{base_model}"
 serve_model = "{serve_model}"
 # Longer is better for agent transcripts; lower it if training runs out of memory.
 max_seq_length = 4096
+# Context length for serving (`afterlife serve-cmd`), separate from training.
+# Lower it if vLLM can't fit the KV cache on your GPU.
+serve_max_model_len = 16384
 
 [eval]
 # Per-probe generation budget. Thinking models need room to finish thinking.
@@ -40,6 +43,11 @@ max_loss_rows = 200
 # Training prompts re-asked after training, answers shown next to the target
 # (one turn per experience, first ones first).
 recall_rows = 8
+# For thinking models, also answer probes and recall prompts with thinking
+# switched off. Training targets are answers without reasoning, so this shows
+# whether a memory is there but hidden by the thinking. Skipped automatically
+# when the chat template has no thinking switch.
+probe_without_thinking = true
 
 [operator]
 # Master switch for the training worker.
@@ -53,6 +61,8 @@ allowed_methods = ["sft", "dft", "asft"]
 max_examples_per_run = 500
 max_steps = 300
 min_minutes_between_runs = 0
+# Training requests that may wait in the queue at once.
+max_pending_requests = 3
 # Drop candidates whose verification.status is not "verified".
 require_verified = false
 # Fraction of sessions held out for evaluation, applied only to experiences
@@ -98,6 +108,7 @@ class OperatorConfig:
     max_examples_per_run: int = 500
     max_steps: int = 300
     min_minutes_between_runs: float = 0
+    max_pending_requests: int = 3
     require_verified: bool = False
     eval_fraction: float = 0.15
     max_example_chars: int = 12000
@@ -110,6 +121,7 @@ class EvalConfig:
     probe_max_new_tokens: int = 2048
     max_loss_rows: int = 200
     recall_rows: int = 8
+    probe_without_thinking: bool = True
 
 
 @dataclass
@@ -117,6 +129,7 @@ class Config:
     base_model: str
     serve_model: str
     max_seq_length: int
+    serve_max_model_len: int
     operator: OperatorConfig
     eval: EvalConfig
     methods: dict[str, dict[str, Any]]
@@ -159,6 +172,7 @@ def load_config(path: Path) -> Config:
         base_model=base_model,
         serve_model=model.get("serve_model") or base_model,
         max_seq_length=int(model.get("max_seq_length", 4096)),
+        serve_max_model_len=int(model.get("serve_max_model_len", 16384)),
         operator=operator,
         eval=EvalConfig(**eval_raw),
         methods={k: dict(v) for k, v in raw.get("methods", {}).items()},

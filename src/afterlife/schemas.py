@@ -80,6 +80,10 @@ def check_messages(messages: Any) -> list[str]:
     for i in target_turns(messages):
         if not messages[i]["content"].strip():
             problems.append(f"messages[{i}] is a training target but empty")
+        if messages[i].get("tool_calls"):
+            problems.append(
+                f"messages[{i}] is a training target with tool_calls (tool calls are context only, not training targets)"
+            )
         if not any(m["role"] == "user" for m in messages[:i]):
             problems.append(f"messages[{i}] is a training target with no user turn before it")
     if not any(m.get("train") for m in messages) and messages[-1]["role"] != "assistant":
@@ -99,13 +103,18 @@ def target_turns(messages: list[dict[str, Any]]) -> list[int]:
 
 def dedup_key(messages: list[dict[str, Any]]) -> str:
     """Hash of the conversation with case/whitespace/unicode-form normalised."""
-    norm = [
-        {
+    norm = []
+    for m in messages:
+        entry: dict[str, Any] = {
             "role": m["role"],
             "content": " ".join(unicodedata.normalize("NFKC", m["content"]).lower().split()),
         }
-        for m in messages
-    ]
+        for extra in MESSAGE_EXTRAS:
+            if extra in m:
+                entry[extra] = m[extra]
+        if m.get("train") is True:
+            entry["train"] = True
+        norm.append(entry)
     return sha256_json(norm)[:16]
 
 

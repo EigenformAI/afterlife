@@ -139,6 +139,42 @@ def test_dedup_key_normalises_case_and_whitespace():
     assert dedup_key(a) == dedup_key(b)
 
 
+def test_dedup_key_distinguishes_train_markers_and_tool_calls():
+    base = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    marked_first = [dict(m, **({"train": True} if i == 1 else {})) for i, m in enumerate(base)]
+    marked_second = [dict(m, **({"train": True} if i == 3 else {})) for i, m in enumerate(base)]
+    assert dedup_key(marked_first) != dedup_key(marked_second)
+
+    tc_a = [
+        {"role": "user", "content": "find x"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "a"}}]},
+        {"role": "tool", "content": "ok", "tool_call_id": "1", "name": "a"},
+        {"role": "assistant", "content": "done"},
+    ]
+    tc_b = [
+        {"role": "user", "content": "find x"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "b"}}]},
+        {"role": "tool", "content": "ok", "tool_call_id": "1", "name": "b"},
+        {"role": "assistant", "content": "done"},
+    ]
+    assert dedup_key(tc_a) != dedup_key(tc_b)
+
+
+def test_target_turn_cannot_have_tool_calls():
+    with pytest.raises(ValidationError, match="tool_calls"):
+        build_experience({
+            "messages": [
+                {"role": "user", "content": "run it"},
+                {"role": "assistant", "content": "calling", "tool_calls": [{"id": "1"}], "train": True},
+            ]
+        })
+
+
 @pytest.mark.parametrize("payload, message", [
     ({"messages": []}, "non-empty list"),
     ({"messages": [{"role": "assistant", "content": "x"}]}, "user turn"),

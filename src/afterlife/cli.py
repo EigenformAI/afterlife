@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from importlib import resources
@@ -126,10 +127,10 @@ def _statuses(store: Store) -> dict[str, str]:
         d = latest.get(eid, {}).get("decision")
         if eid in in_active:
             out[eid] = "active"
-        elif eid in trained:
-            out[eid] = "trained"
         elif d and d != "nominate":
             out[eid] = d
+        elif eid in trained:
+            out[eid] = "trained"
         elif e.get("eval_only"):
             out[eid] = "eval-only"
         elif eid in selected:
@@ -292,37 +293,38 @@ def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
         raise CliError("training runs on the operator's worker; use `afterlife train --request`", EXIT_INPUT)
     if not config.operator.training_enabled:
         raise CliError("training is disabled by the operator", EXIT_REFUSED)
-    pending = [r["request_id"] for r in store.requests() if r["status"] == "pending"]
-    if len(pending) >= config.operator.max_pending_requests:
-        raise CliError(
-            f"{len(pending)} requests already waiting (operator limit {config.operator.max_pending_requests}); "
-            "wait for the worker or check `afterlife status`", EXIT_REFUSED, pending=pending,
-        )
-    request_id = new_id("req")
-    ts = build_training_set(store, config, split_seed=request_id)
-    if not ts["train"]:
-        raise CliError("nothing would be trained: the current selection is empty", EXIT_INPUT,
-                       counts=ts["counts"])
-    try:
-        overrides = dict(parse_param(p) for p in args.set or [])
-        recipe = resolve_recipe(config, args.method, overrides,
-                                train_rows=rows_per_pass(config, ts["counts"]["train_rows"]))
-    except RecipeError as exc:
-        raise CliError(str(exc), EXIT_REFUSED if "operator" in str(exc) else EXIT_INPUT) from exc
-    request = {
-        "request_id": request_id, "created_at": utc_now(), "updated_at": utc_now(),
-        "status": "pending", "method": args.method, "params": overrides, "note": args.note,
-        "strategy_at_request": {"mode": ts["mode"], "policy_hash": ts["policy_hash"]},
-        "counts_at_request": ts["counts"],
-        # What gets trained is fixed now, not when the worker gets round to it.
-        "frozen_selection": {
-            "train_ids": [e["experience_id"] for e in ts["train"]],
-            "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
-            "excluded": ts["excluded"],
-        },
-        "created_ns": time.time_ns(),
-    }
-    store.save_request(request)
+    with store.locked():
+        pending = [r["request_id"] for r in store.requests() if r["status"] == "pending"]
+        if len(pending) >= config.operator.max_pending_requests:
+            raise CliError(
+                f"{len(pending)} requests already waiting (operator limit {config.operator.max_pending_requests}); "
+                "wait for the worker or check `afterlife status`", EXIT_REFUSED, pending=pending,
+            )
+        request_id = new_id("req")
+        ts = build_training_set(store, config, split_seed=request_id)
+        if not ts["train"]:
+            raise CliError("nothing would be trained: the current selection is empty", EXIT_INPUT,
+                           counts=ts["counts"])
+        try:
+            overrides = dict(parse_param(p) for p in args.set or [])
+            recipe = resolve_recipe(config, args.method, overrides,
+                                    train_rows=rows_per_pass(config, ts["counts"]["train_rows"]))
+        except RecipeError as exc:
+            raise CliError(str(exc), EXIT_REFUSED if "operator" in str(exc) else EXIT_INPUT) from exc
+        request = {
+            "request_id": request_id, "created_at": utc_now(), "updated_at": utc_now(),
+            "status": "pending", "method": args.method, "params": overrides, "note": args.note,
+            "strategy_at_request": {"mode": ts["mode"], "policy_hash": ts["policy_hash"]},
+            "counts_at_request": ts["counts"],
+            # What gets trained is fixed now, not when the worker gets round to it.
+            "frozen_selection": {
+                "train_ids": [e["experience_id"] for e in ts["train"]],
+                "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
+                "excluded": ts["excluded"],
+            },
+            "created_ns": time.time_ns(),
+        }
+        store.save_request(request)
     return {"request": request, "recipe": recipe,
             "message": "queued; the operator's worker will pick it up"}
 
@@ -389,10 +391,14 @@ def _set_active(store: Store, run_id: str | None, actor: str, action: str, to: s
            "history": active.get("history", []) + [entry]}
     store.write_json(store.active_path, new)
     link = store.root / "active-adapter"
-    if link.is_symlink() or link.exists():
-        link.unlink()
     if adapter_path:
-        link.symlink_to(Path("runs") / run_id / "adapter")
+        tmp_link = store.root / ".active-adapter.tmp"
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink()
+        tmp_link.symlink_to(Path("runs") / run_id / "adapter")
+        os.replace(tmp_link, link)
+    elif link.is_symlink() or link.exists():
+        link.unlink()
     return {k: v for k, v in new.items() if k != "history"} | {"stable_path": str(link)}
 
 

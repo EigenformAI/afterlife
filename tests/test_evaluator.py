@@ -31,3 +31,15 @@ def test_thinking_switch_detection():
             return "<asst>"
 
     assert has_thinking_switch(Thinking()) and not has_thinking_switch(Plain())
+
+
+def test_sample_recall_rows_spreads_across_distinct_experiences():
+    from afterlife.evaluator import _sample_recall_rows
+
+    rows = [
+        {"experience_id": "e0", "turn": 1},
+        {"experience_id": "e0", "turn": 3},
+        *({"experience_id": f"e{i}", "turn": 1} for i in range(1, 10)),
+    ]
+    sampled = _sample_recall_rows(rows, 5)
+    assert [r["experience_id"] for r in sampled] == ["e0", "e2", "e4", "e6", "e8"]

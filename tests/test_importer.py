@@ -94,3 +94,13 @@ def test_context_budget_drops_oldest_exchanges(home, cli, tmp_path):
     _, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
     last = _messages(home, out["added"][-1])
     assert last[0]["content"].startswith("q3") and len(last) == 4  # 6 messages would be 323 chars
+
+
+def test_import_skips_tool_call_turns_as_targets(home, cli, tmp_path):
+    session = [
+        {"role": "user", "content": "check x"},
+        {"role": "assistant", "content": "Let me check.", "tool_calls": [{"id": "c1", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "42"},
+    ]
+    code, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
+    assert code == 0 and out["added"] == [] and out["exchanges_without_answer"] == 1

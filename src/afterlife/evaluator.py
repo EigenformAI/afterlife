@@ -143,6 +143,22 @@ def _generate(
     return outputs
 
 
+def _sample_recall_rows(train_rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Pick one row per distinct experience, evenly spaced across the training set."""
+    if limit <= 0 or not train_rows:
+        return []
+    distinct: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, row in enumerate(train_rows):
+        eid = row.get("experience_id") or f"row:{i}"
+        if eid not in seen:
+            seen.add(eid)
+            distinct.append(row)
+    if len(distinct) <= limit:
+        return distinct
+    return [distinct[(i * len(distinct)) // limit] for i in range(limit)]
+
+
 def evaluate_run(run_dir: Path) -> dict[str, Any]:
     from contextlib import nullcontext
 
@@ -179,13 +195,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     train_rows = _read_jsonl(run_dir / "train.jsonl")
     heldout_rows = _read_jsonl(run_dir / "heldout.jsonl")
     probes = load_probes(store_root)
-    # One training turn per experience first, so the sample covers as many memories as possible.
-    recall_rows: list[dict[str, Any]] = []
-    for row in train_rows:
-        if len(recall_rows) < eval_cfg.recall_rows and row.get("experience_id") not in {
-            r.get("experience_id") for r in recall_rows
-        }:
-            recall_rows.append(row)
+    recall_rows = _sample_recall_rows(train_rows, eval_cfg.recall_rows)
 
     losses: dict[str, dict[str, float | None]] = {}
     train_scored: dict[str, list[tuple[float, int] | None]] = {}
@@ -220,11 +230,13 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         a, b = losses["updated"][split], losses.get(ref, {}).get(split)
         return None if a is None or b is None else round(a - b, 4)
 
+    answer_keys = [name + suffix for name in variants for suffix, _ in modes]
     summary = {
         "memories": {
             "trained": len(memories),
             "loss_fell_vs_base": sum(1 for m in scored_both if m["loss"]["updated"] < m["loss"]["base"]),
             "recall_samples": len(recall_rows),
+            "truncated_rows": sum(1 for s in train_scored["updated"] if s is None),
         },
         "loss": losses,
         "heldout_loss_change_vs_base": delta("heldout", "base"),
@@ -233,8 +245,12 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         "heldout_rows": len(heldout_rows),
         "probes": len(probes),
         "probes_unfinished": {
-            name: sum(1 for a in answers.values() if a.get(name, {}).get("answer") == "")
-            for name in variants
+            key: sum(1 for a in answers.values() if a.get(key, {}).get("answer") == "")
+            for key in answer_keys
+        },
+        "recall_unfinished": {
+            key: sum(1 for a in recall_answers if a.get(key, {}).get("answer") == "")
+            for key in answer_keys
         },
         "probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
         "probed_without_thinking": len(modes) > 1,

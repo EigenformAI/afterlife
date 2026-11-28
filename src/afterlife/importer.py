@@ -127,7 +127,13 @@ def session_experiences(
     ranges = _exchanges(messages)
     payloads = []
     for k, (start, end) in enumerate(ranges):
-        answers = [i for i in range(start, end) if messages[i]["role"] == "assistant" and messages[i]["content"].strip()]
+        answers = [
+            i
+            for i in range(start, end)
+            if messages[i]["role"] == "assistant"
+            and messages[i]["content"].strip()
+            and not messages[i].get("tool_calls")
+        ]
         if not answers:
             stats["exchanges_without_answer"] += 1
             continue

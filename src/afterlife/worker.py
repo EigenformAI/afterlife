@@ -229,10 +229,12 @@ def run_pending(store: Store, *, once: bool = True, dry_run: bool = False, poll_
             pending = [r for r in store.requests() if r["status"] == "pending"]
             for request in pending:
                 try:
-                    results.append({"request_id": request["request_id"], "ok": True,
-                                    "manifest": process_request(store, request, dry_run=dry_run)})
+                    item = {"request_id": request["request_id"], "ok": True,
+                            "manifest": process_request(store, request, dry_run=dry_run)}
                 except Exception as exc:  # one bad request must not stop the queue
-                    results.append({"request_id": request["request_id"], "ok": False, "error": str(exc)})
+                    item = {"request_id": request["request_id"], "ok": False, "error": str(exc)}
+                if once:
+                    results.append(item)
             if once:
                 return results
             time.sleep(poll_seconds)

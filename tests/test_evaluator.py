@@ -21,6 +21,43 @@ def test_mean_of_nothing_is_none():
     assert _mean([None]) is None and _mean([]) is None
 
 
+def test_thinking_switch_detection():
+    from afterlife.evaluator import has_thinking_switch
+
+    class Thinking:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking=True):
+            return "<asst>" + ("" if enable_thinking else "<think></think>")
+
+    class Plain:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, **_):
+            return "<asst>"
+
+    assert has_thinking_switch(Thinking()) and not has_thinking_switch(Plain())
+
+
+def test_sample_recall_rows_spreads_across_distinct_experiences():
+    from afterlife.evaluator import _sample_recall_rows
+
+    rows = [
+        {"experience_id": "e0", "turn": 1},
+        {"experience_id": "e0", "turn": 3},
+        *({"experience_id": f"e{i}", "turn": 1} for i in range(1, 10)),
+    ]
+    sampled = _sample_recall_rows(rows, 5)
+    assert [r["experience_id"] for r in sampled] == ["e0", "e2", "e4", "e6", "e8"]
+
+
+def test_recall_hidden_by_thinking_counts_unfinished_thinking_only():
+    from afterlife.evaluator import _recall_hidden_by_thinking
+
+    answers = [
+        {"updated": {"answer": ""}, "updated/no_thinking": {"answer": "42"}},
+        {"updated": {"answer": "42"}, "updated/no_thinking": {"answer": "42"}},
+        {"updated": {"answer": ""}, "updated/no_thinking": {"answer": ""}},
+    ]
+    assert _recall_hidden_by_thinking(answers) == 1
+
+
 def test_agent_probes_cannot_take_a_shipped_probe_id(tmp_path):
     custom = [{"id": "reg-arith", "prompt": "custom one"}, {"id": "reg-arith", "prompt": "custom two"},
               {"prompt": "no id"}, {"id": "bad", "prompt": ["not", "a", "string"]}, "not an object"]

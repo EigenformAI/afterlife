@@ -76,7 +76,9 @@ at the time of the request. It then evaluates the adapter and marks it
 - held-out loss
 - side-by-side probe answers
 
-Nothing is activated automatically.
+Nothing is activated automatically. If the worker dies mid-run (out of
+memory, reboot), the next `afterlife worker` marks that request as failed
+and moves on.
 
 ### 5. Start a new session with the adapter
 
@@ -86,7 +88,11 @@ afterlife activate --run latest
 afterlife serve-cmd                         # prints the vLLM command for base + active adapter
 ```
 
-Point your agent at model name `afterlife` on that server. `afterlife rollback`
+Point your agent at model name `afterlife` on that server. The name stays
+the same with or without an active adapter; with one, the base model is also
+served as `afterlife-base`. The serving context length is
+`[model].serve_max_model_len` (default 16384), separate from training's
+`max_seq_length`. `afterlife rollback`
 undoes the last switch (repeat it to keep going back), and `rollback --to base`
 turns adapters off.
 Restart or reload the server after either one.
@@ -251,7 +257,10 @@ out.
   longer allow is dropped (with the reason), never replaced. Defaults, limits,
   models and eval settings are read at run time and recorded in the run.
 - Experiences carry the answer only. A thinking model's reasoning isn't
-  trained on.
+  trained on. Eval also probes with thinking off, the format training uses.
+- Eval runs on the 4-bit training checkpoint, but vLLM serves the
+  full-precision model. A memory that is only half learned may behave
+  differently once served. Each eval records `evaluated_model`.
 - Each target turn (the final assistant turn, or each turn marked
   `"train": true`) becomes one training row. The conversation before it is
   rendered with the model's own chat template, as it would be at inference,

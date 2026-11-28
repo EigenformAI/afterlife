@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from afterlife.config import Config
-from afterlife.recipes import resolve_recipe, rows_per_pass, train_sft_kwargs
+from afterlife.recipes import rehearsal_rows_per_pass, resolve_recipe, train_sft_kwargs
 from afterlife.selection import admission_problem, build_training_set, content_hash, to_trainer_rows
 from afterlife.store import Store, new_id, utc_now
 
@@ -125,7 +125,8 @@ def prepare_run(store: Store, config: Config, request: dict[str, Any]) -> Path:
         raise WorkerError("nothing to train on: the current selection is empty after validation")
     train_rows = [r for e in ts["train"] for r in to_trainer_rows(e)]
     recipe = resolve_recipe(config, request["method"], request.get("params", {}),
-                            train_rows=rows_per_pass(config, len(train_rows)))
+                            train_rows=len(train_rows),
+                            rehearsal_rows=rehearsal_rows_per_pass(config, len(train_rows)))
 
     run_id = new_id("run")
     run_dir = store.run_dir(run_id)

@@ -18,7 +18,7 @@ from afterlife import __version__
 from afterlife.config import DEFAULT_BASE_MODEL, ConfigError, render_default_config
 from afterlife.policies import PolicyError, current_strategy, set_strategy, validate_policy
 from afterlife.recipes import (
-    METHODS, RecipeError, describe_methods, parse_param, resolve_recipe, rows_per_pass,
+    METHODS, RecipeError, describe_methods, parse_param, rehearsal_rows_per_pass, resolve_recipe,
 )
 from afterlife.schemas import ValidationError, build_decision, build_experience, embedded_decision, find_secrets
 from afterlife.selection import build_training_set, content_hash, select
@@ -133,10 +133,10 @@ def _statuses(store: Store) -> dict[str, str]:
         d = latest.get(eid, {}).get("decision")
         if eid in in_active:
             out[eid] = "active"
-        elif eid in trained:
-            out[eid] = "trained"
         elif d and d != "nominate":
             out[eid] = d
+        elif eid in trained:
+            out[eid] = "trained"
         elif e.get("eval_only"):
             out[eid] = "eval-only"
         elif eid in selected:
@@ -277,22 +277,26 @@ def cmd_preview(args: argparse.Namespace) -> dict[str, Any]:
         key = r.split(":")[0] if not r.startswith("duplicate") else "duplicate"
         reasons[key] = reasons.get(key, 0) + 1
     config = store.config()
-    rows = rows_per_pass(config, ts["counts"]["train_rows"])
+    mem_rows = ts["counts"]["train_rows"]
+    reh_rows = rehearsal_rows_per_pass(config, mem_rows)
     passes = {}
     for m in config.operator.allowed_methods:
         try:
-            passes[m] = resolve_recipe(config, m, {}, train_rows=rows).get("passes_per_example")
+            passes[m] = resolve_recipe(config, m, {}, train_rows=mem_rows, rehearsal_rows=reh_rows).get("passes_per_example")
         except RecipeError as exc:
             passes[m] = str(exc)
-    return {"mode": ts["mode"], "policy_hash": ts["policy_hash"], "counts": ts["counts"],
-            "passes_per_example_at_default_steps": passes,
-            "excluded_by_reason": reasons,
-            "excluded": ts["excluded"],
-            "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
-            "note": "Held-out experiences are used for eval, not trained. Experiences you mark "
-                    "eval_only are always held out; nominated ones never are. Others picked by "
-                    "the mode or policy are split afresh for each request, so this list can differ "
-                    "from the one a request gets."}
+    out = {"mode": ts["mode"], "policy_hash": ts["policy_hash"], "counts": ts["counts"],
+           "passes_per_example_at_default_steps": passes,
+           "excluded_by_reason": reasons,
+           "excluded": ts["excluded"],
+           "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
+           "note": "Held-out experiences are used for eval, not trained. Experiences you mark "
+                   "eval_only are always held out; nominated ones never are. Others picked by "
+                   "the mode or policy are split afresh for each request, so this list can differ "
+                   "from the one a request gets."}
+    if reh_rows:
+        out["rehearsal_rows_per_epoch"] = reh_rows
+    return out
 
 
 def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
@@ -302,38 +306,40 @@ def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
         raise CliError("training runs on the operator's worker; use `afterlife train --request`", EXIT_INPUT)
     if not config.operator.training_enabled:
         raise CliError("training is disabled by the operator", EXIT_REFUSED)
-    pending = [r["request_id"] for r in store.requests() if r["status"] == "pending"]
-    if len(pending) >= config.operator.max_pending_requests:
-        raise CliError(f"{len(pending)} request(s) already waiting (operator limit "
-                       f"{config.operator.max_pending_requests}); wait for the worker", EXIT_REFUSED,
-                       pending=pending)
-    request_id = new_id("req")
-    ts = build_training_set(store, config, split_seed=request_id)
-    if not ts["train"]:
-        raise CliError("nothing would be trained: the current selection is empty", EXIT_INPUT,
-                       counts=ts["counts"])
-    try:
-        overrides = dict(parse_param(p) for p in args.set or [])
-        recipe = resolve_recipe(config, args.method, overrides,
-                                train_rows=rows_per_pass(config, ts["counts"]["train_rows"]))
-    except RecipeError as exc:
-        raise CliError(str(exc), EXIT_REFUSED if exc.refused else EXIT_INPUT) from exc
-    request = {
-        "request_id": request_id, "created_at": utc_now(), "updated_at": utc_now(),
-        "status": "pending", "method": args.method, "params": overrides, "note": args.note,
-        "strategy_at_request": {"mode": ts["mode"], "policy_hash": ts["policy_hash"]},
-        "counts_at_request": ts["counts"],
-        # What gets trained is fixed now, not when the worker gets round to it.
-        "frozen_selection": {
-            "train_ids": [e["experience_id"] for e in ts["train"]],
-            "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
-            "excluded": ts["excluded"],
-            "content_hashes": {e["experience_id"]: content_hash(e) for e in ts["train"] + ts["heldout"]},
-        },
-        "active_at_request": store.active().get("run_id"),
-        "created_ns": time.time_ns(),
-    }
-    store.save_request(request)
+    with store.locked():
+        pending = [r["request_id"] for r in store.requests() if r["status"] == "pending"]
+        if len(pending) >= config.operator.max_pending_requests:
+            raise CliError(f"{len(pending)} request(s) already waiting (operator limit "
+                           f"{config.operator.max_pending_requests}); wait for the worker", EXIT_REFUSED,
+                           pending=pending)
+        request_id = new_id("req")
+        ts = build_training_set(store, config, split_seed=request_id)
+        if not ts["train"]:
+            raise CliError("nothing would be trained: the current selection is empty", EXIT_INPUT,
+                           counts=ts["counts"])
+        try:
+            overrides = dict(parse_param(p) for p in args.set or [])
+            recipe = resolve_recipe(config, args.method, overrides,
+                                    train_rows=ts["counts"]["train_rows"],
+                                        rehearsal_rows=rehearsal_rows_per_pass(config, ts["counts"]["train_rows"]))
+        except RecipeError as exc:
+            raise CliError(str(exc), EXIT_REFUSED if exc.refused else EXIT_INPUT) from exc
+        request = {
+            "request_id": request_id, "created_at": utc_now(), "updated_at": utc_now(),
+            "status": "pending", "method": args.method, "params": overrides, "note": args.note,
+            "strategy_at_request": {"mode": ts["mode"], "policy_hash": ts["policy_hash"]},
+            "counts_at_request": ts["counts"],
+            # What gets trained is fixed now, not when the worker gets round to it.
+            "frozen_selection": {
+                "train_ids": [e["experience_id"] for e in ts["train"]],
+                "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
+                "excluded": ts["excluded"],
+                "content_hashes": {e["experience_id"]: content_hash(e) for e in ts["train"] + ts["heldout"]},
+            },
+            "active_at_request": store.active().get("run_id"),
+            "created_ns": time.time_ns(),
+        }
+        store.save_request(request)
     result = {"request": request, "recipe": recipe, "message": "queued; the operator's worker will pick it up",
               "note": "What is trained and your --set overrides are fixed now. Defaults, operator limits, "
                       "models, probes and eval settings are read when the worker runs it, so `recipe` "
@@ -524,7 +530,9 @@ def cmd_serve_cmd(args: argparse.Namespace) -> dict[str, Any]:
     with store.locked():
         store.sync_active_link()
     active = store.active()
-    cmd = ["vllm", "serve", config.serve_model, "--max-model-len", str(config.max_seq_length)]
+    cmd = ["vllm", "serve", config.serve_model, "--max-model-len", str(config.serve_max_model_len)]
+    # The agent always talks to model "afterlife": the adapter when one is
+    # active, otherwise the base model under the same name.
     if active.get("run_id"):
         mismatch = _model_mismatch(config, _resolve(store, active["run_id"]))
         if mismatch:

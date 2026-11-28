@@ -134,8 +134,24 @@ def split_thinking(text: str) -> dict[str, str | None]:
     return {"thinking": None, "answer": text.strip()}
 
 
-def _generate(model: Any, tokenizer: Any, conversations: list[tuple[list[dict[str, Any]], list | None]],
-              max_new_tokens: int) -> list[str]:
+def has_thinking_switch(tokenizer: Any) -> bool:
+    """Does the chat template render differently with enable_thinking=False (Qwen3-style)?"""
+    probe = [{"role": "user", "content": "x"}]
+    try:
+        on = tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        off = tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    except Exception:
+        return False
+    return on != off
+
+
+def _generate(
+    model: Any,
+    tokenizer: Any,
+    conversations: list[tuple[list[dict[str, Any]], list | None]],
+    max_new_tokens: int,
+    **template_kwargs: Any,
+) -> list[str]:
     """Greedy answers to (messages, tool definitions) pairs."""
     import torch
 
@@ -147,7 +163,10 @@ def _generate(model: Any, tokenizer: Any, conversations: list[tuple[list[dict[st
     outputs: list[str] = []
     for i in range(0, len(conversations), PROBE_BATCH_SIZE):
         batch = [
-            tokenizer.apply_chat_template(c, tokenize=False, add_generation_prompt=True, **({"tools": t} if t else {}))
+            tokenizer.apply_chat_template(
+                c, tokenize=False, add_generation_prompt=True,
+                **({"tools": t} if t else {}), **template_kwargs,
+            )
             for c, t in conversations[i : i + PROBE_BATCH_SIZE]
         ]
         inputs = text_tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
@@ -161,11 +180,37 @@ def _generate(model: Any, tokenizer: Any, conversations: list[tuple[list[dict[st
     return outputs
 
 
+def _sample_recall_rows(train_rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Pick one row per distinct experience, evenly spaced across the training set."""
+    if limit <= 0 or not train_rows:
+        return []
+    distinct: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, row in enumerate(train_rows):
+        eid = row.get("experience_id") or f"row:{i}"
+        if eid not in seen:
+            seen.add(eid)
+            distinct.append(row)
+    if len(distinct) <= limit:
+        return distinct
+    return [distinct[(i * len(distinct)) // limit] for i in range(limit)]
+
+
+def _recall_hidden_by_thinking(recall_answers: list[dict[str, Any]]) -> int:
+    """Count recall prompts that failed to finish with thinking on yet answered under /no_thinking."""
+    return sum(
+        1
+        for a in recall_answers
+        if a.get("updated", {}).get("answer") == ""
+        and bool(a.get("updated/no_thinking", {}).get("answer"))
+    )
+
+
 def evaluate_run(run_dir: Path) -> dict[str, Any]:
     from contextlib import nullcontext
 
+    from unsloth import FastLanguageModel  # import unsloth before peft/transformers
     from peft import PeftModel
-    from unsloth import FastLanguageModel
 
     from afterlife.config import load_config
     from afterlife.trainer.qlora import _load_base_model
@@ -203,26 +248,34 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     train_rows = _read_jsonl(run_dir / "train.jsonl")
     heldout_rows = _read_jsonl(run_dir / "heldout.jsonl")
     probes = load_probes(store_root)
-    # One training turn per experience first, so the sample covers as many memories as possible.
+    # One training turn per experience, evenly spaced across the training set.
     # Each is asked with the context it was trained on (oldest turns trimmed to fit the window);
     # rows too long to train on are skipped here too.
     from afterlife.trainer.qlora import _fit_sft_row
 
-    recall_rows: list[dict[str, Any]] = []
-    for row in train_rows:
-        if len(recall_rows) < eval_cfg.recall_rows and row.get("experience_id") not in {
-            r.get("experience_id") for r in recall_rows
-        }:
-            fitted: list[dict[str, Any]] = []
-            if _fit_sft_row(tokenizer, prompt=None, raw_response=row["raw_response"], context=_context(row),
-                            max_seq_length=max_seq, stats={}, tools=row.get("tools"), fitted_context=fitted):
-                recall_rows.append({**row, "messages": fitted})
+    fitted_recall: list[dict[str, Any]] = []
+    seen_eids: set[str] = set()
+    for i, row in enumerate(train_rows):
+        eid = row.get("experience_id") or f"row:{i}"
+        if eid in seen_eids:
+            continue
+        fitted: list[dict[str, Any]] = []
+        if _fit_sft_row(tokenizer, prompt=None, raw_response=row["raw_response"], context=_context(row),
+                        max_seq_length=max_seq, stats={}, tools=row.get("tools"), fitted_context=fitted):
+            seen_eids.add(eid)
+            fitted_recall.append({**row, "messages": fitted})
+    recall_rows = _sample_recall_rows(fitted_recall, eval_cfg.recall_rows)
 
     losses: dict[str, dict[str, float | None]] = {}
     train_scored: dict[str, list[tuple[float, int] | None]] = {}
     answers: list[dict[str, Any]] = [{} for _ in probes]
     recall_answers: list[dict[str, Any]] = [{} for _ in recall_rows]
     n_loss = eval_cfg.max_loss_rows
+    # Answers keyed "<variant>" (template default) and, for thinking models,
+    # "<variant>/no_thinking", the format training targets are written in.
+    modes: list[tuple[str, dict[str, Any]]] = [("", {})]
+    if eval_cfg.probe_without_thinking and has_thinking_switch(tokenizer):
+        modes.append(("/no_thinking", {"enable_thinking": False}))
     for name in variants:
         with use(name):
             train_scored[name] = _completion_nll_rows(model, tokenizer, train_rows, max_seq, n_loss)
@@ -232,11 +285,12 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             }
             conversations = [([{"role": "user", "content": p["prompt"]}], None) for p in probes]
             conversations += [(_context(r), r.get("tools")) for r in recall_rows]
-            texts = _generate(model, tokenizer, conversations, eval_cfg.probe_max_new_tokens)
-            for slot, text in zip(answers, texts):
-                slot[name] = split_thinking(text)
-            for slot, text in zip(recall_answers, texts[len(probes):]):
-                slot[name] = split_thinking(text)
+            for suffix, kwargs in modes:
+                texts = _generate(model, tokenizer, conversations, eval_cfg.probe_max_new_tokens, **kwargs)
+                for slot, text in zip(answers, texts):
+                    slot[name + suffix] = split_thinking(text)
+                for slot, text in zip(recall_answers, texts[len(probes):]):
+                    slot[name + suffix] = split_thinking(text)
 
     memories = _per_memory(train_rows, train_scored)
     scored_both = [m for m in memories if m["loss"]["base"] is not None and m["loss"]["updated"] is not None]
@@ -245,11 +299,13 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         a, b = losses["updated"][split], losses.get(ref, {}).get(split)
         return None if a is None or b is None else round(a - b, 4)
 
+    answer_keys = [name + suffix for name in variants for suffix, _ in modes]
     summary = {
         "memories": {
             "trained": len(memories),
             "loss_fell_vs_base": sum(1 for m in scored_both if m["loss"]["updated"] < m["loss"]["base"]),
             "recall_samples": len(recall_rows),
+            "truncated_rows": sum(1 for s in train_scored["updated"] if s is None),
         },
         "loss": losses,
         "heldout_loss_change_vs_base": delta("heldout", "base"),
@@ -258,10 +314,16 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         "heldout_rows": len(heldout_rows),
         "probes": len(probes),
         "probes_unfinished": {
-            name: sum(1 for a in answers if a.get(name, {}).get("answer") == "")
-            for name in variants
+            key: sum(1 for a in answers if a.get(key, {}).get("answer") == "")
+            for key in answer_keys
         },
+        "recall_unfinished": {
+            key: sum(1 for a in recall_answers if a.get(key, {}).get("answer") == "")
+            for key in answer_keys
+        },
+        "recall_hidden_by_thinking": _recall_hidden_by_thinking(recall_answers) if len(modes) > 1 else 0,
         "probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
+        "probed_without_thinking": len(modes) > 1,
         "evaluated_on": manifest["base_model"],
         "served_on": manifest.get("serve_model"),
         "note": "Negative loss change = updated adapter predicts those memories better. Lower loss "

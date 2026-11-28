@@ -225,6 +225,15 @@ def test_status_active_means_in_the_adapter_running_now(home, cli, write_json):
     assert _ids(cli) == {a: "trained", b: "trained"}
 
 
+def test_excluding_decision_beats_inactive_trained_status(home, cli, write_json):
+    _, out = cli("nominate", "--file", write_json([experience("a"), experience("b", session="s2")]))
+    a, b = out["nominated"]
+    _fake_ready_run(home, "run-a", "2026-01-01T00:00:00Z")
+    Store(home).write_json(home / "runs" / "run-a" / "selection.json", {"train_ids": [a, b]})
+    cli("reject", "--id", a, "--reason", "not wanted")
+    assert _ids(cli) == {a: "reject", b: "trained"}
+
+
 def test_operator_can_forbid_agent_activation(home, cli):
     cfg = home / "config.toml"
     cfg.write_text(cfg.read_text().replace("agent_may_activate = true", "agent_may_activate = false"))

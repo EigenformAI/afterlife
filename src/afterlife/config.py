@@ -31,6 +31,13 @@ base_model = "{base_model}"
 serve_model = "{serve_model}"
 # Longer is better for agent transcripts; lower it if training runs out of memory.
 max_seq_length = 4096
+# Context length for serving (`afterlife serve-cmd`), separate from training.
+# Lower it if vLLM can't fit the KV cache on your GPU.
+serve_max_model_len = 16384
+# For thinking models, synthesize a brief native-format thought bridge on
+# answer-only experiences using the base model before training. Ignored on
+# non-thinking models.
+synthesize_thinking = true
 
 [eval]
 # Per-probe generation budget. Thinking models need room to finish thinking.
@@ -40,6 +47,11 @@ max_loss_rows = 200
 # Training prompts re-asked after training, answers shown next to the target
 # (one turn per experience, first ones first).
 recall_rows = 8
+# For thinking models, also answer probes and recall prompts with thinking
+# switched off. Training targets are answers without reasoning, so this shows
+# whether a memory is there but hidden by the thinking. Skipped automatically
+# when the chat template has no thinking switch.
+probe_without_thinking = true
 
 [operator]
 # Master switch for the training worker.
@@ -69,23 +81,27 @@ max_example_chars = 12000
 # Optional general-text dataset mixed into training to limit forgetting,
 # e.g. "wikitext" style HF dataset name. Empty disables rehearsal.
 rehearsal_dataset = ""
+# Fraction of the combined training pass (memories + rehearsal) that comes
+# from rehearsal_dataset when enabled (e.g. 0.15 = 15% of total rows).
+rehearsal_fraction = 0.15
+# Optional fixed row count override (0 uses rehearsal_fraction instead).
 rehearsal_rows_per_epoch = 0
 
 # Per-method defaults. The agent may override the knobs listed in
 # afterlife.recipes.PARAM_BOUNDS within those bounds.
 [methods.sft]
 learning_rate = 2e-4
-max_steps = 100
+epochs = 3.0
 lora_rank = 32
 
 [methods.dft]
 learning_rate = 2e-4
-max_steps = 100
+epochs = 3.0
 lora_rank = 32
 
 [methods.asft]
 learning_rate = 2e-4
-max_steps = 100
+epochs = 3.0
 lora_rank = 32
 asft_kl_weight = 0.1
 """
@@ -109,6 +125,7 @@ class OperatorConfig:
     eval_fraction: float = 0.15
     max_example_chars: int = 12000
     rehearsal_dataset: str = ""
+    rehearsal_fraction: float = 0.15
     rehearsal_rows_per_epoch: int = 0
 
 
@@ -117,6 +134,7 @@ class EvalConfig:
     probe_max_new_tokens: int = 2048
     max_loss_rows: int = 200
     recall_rows: int = 8
+    probe_without_thinking: bool = True
 
 
 @dataclass
@@ -124,10 +142,12 @@ class Config:
     base_model: str
     serve_model: str
     max_seq_length: int
+    serve_max_model_len: int
     operator: OperatorConfig
     eval: EvalConfig
     methods: dict[str, dict[str, Any]]
     raw: dict[str, Any]
+    synthesize_thinking: bool = True
 
 
 def render_default_config(base_model: str = DEFAULT_BASE_MODEL, serve_model: str | None = None) -> str:
@@ -156,6 +176,8 @@ def load_config(path: Path) -> Config:
     operator = OperatorConfig(**op_raw)
     if not 0 <= operator.eval_fraction < 1:
         raise ConfigError("[operator].eval_fraction must be in [0, 1)")
+    if not 0 <= operator.rehearsal_fraction < 1:
+        raise ConfigError("[operator].rehearsal_fraction must be in [0, 1)")
     if operator.max_pending_requests < 1:
         raise ConfigError("[operator].max_pending_requests must be at least 1")
     if operator.max_run_minutes < 0:
@@ -170,6 +192,8 @@ def load_config(path: Path) -> Config:
         base_model=base_model,
         serve_model=model.get("serve_model") or base_model,
         max_seq_length=int(model.get("max_seq_length", 4096)),
+        serve_max_model_len=int(model.get("serve_max_model_len", 16384)),
+        synthesize_thinking=bool(model.get("synthesize_thinking", True)),
         operator=operator,
         eval=EvalConfig(**eval_raw),
         methods={k: dict(v) for k, v in raw.get("methods", {}).items()},

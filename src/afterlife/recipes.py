@@ -58,15 +58,34 @@ class RecipeError(Exception):
         self.refused = refused
 
 
+def effective_grad_accum(train_rows: int | None) -> int:
+    """Scale down gradient accumulation on tiny selections so small runs still get multiple updates."""
+    if train_rows is None or train_rows > 16:
+        return GRAD_ACCUM
+    return 1 if train_rows <= 8 else 2
+
+
 def steps_per_pass(train_rows: int) -> int:
     """Optimizer steps for one pass over train_rows (the last step of a pass may be partial)."""
-    return max(1, math.ceil(math.ceil(train_rows / BATCH_SIZE) / GRAD_ACCUM))
+    ga = effective_grad_accum(train_rows)
+    return max(1, math.ceil(math.ceil(train_rows / BATCH_SIZE) / ga))
+
+
+def rehearsal_rows_per_pass(config: Config, train_rows: int = 0) -> int:
+    """Rehearsal rows for one pass: explicit count if set, else rehearsal_fraction of total."""
+    op = config.operator
+    if not op.rehearsal_dataset:
+        return 0
+    if op.rehearsal_rows_per_epoch > 0:
+        return op.rehearsal_rows_per_epoch
+    if op.rehearsal_fraction > 0 and train_rows > 0:
+        return max(1, round((op.rehearsal_fraction / (1.0 - op.rehearsal_fraction)) * train_rows))
+    return 0
 
 
 def rows_per_pass(config: Config, train_rows: int) -> int:
     """Rows in one pass: the selection's target turns plus any rehearsal rows."""
-    op = config.operator
-    return train_rows + (op.rehearsal_rows_per_epoch if op.rehearsal_dataset else 0)
+    return train_rows + rehearsal_rows_per_pass(config, train_rows)
 
 
 def passes_per_example(max_steps: int, train_rows: int) -> float:
@@ -111,7 +130,11 @@ def parse_param(text: str) -> tuple[str, Any]:
 
 
 def resolve_recipe(
-    config: Config, method: str, overrides: dict[str, Any], train_rows: int | None = None
+    config: Config,
+    method: str,
+    overrides: dict[str, Any],
+    train_rows: int | None = None,
+    rehearsal_rows: int = 0,
 ) -> dict[str, Any]:
     """Merge operator defaults with agent overrides; validate against bounds and caps.
 
@@ -141,13 +164,14 @@ def resolve_recipe(
     if "epochs" in overrides and "max_steps" in overrides:
         raise RecipeError("set epochs or max_steps, not both")
     cap = config.operator.max_steps
-    if "epochs" in params and train_rows:
-        if "max_steps" not in overrides:
-            params["max_steps"] = max(1, math.ceil(params["epochs"] * steps_per_pass(train_rows)))
+    total_rows = (train_rows + rehearsal_rows) if train_rows else None
+    if "epochs" in params and total_rows and "max_steps" not in overrides:
+        params["max_steps"] = max(1, math.ceil(params["epochs"] * steps_per_pass(total_rows)))
         if params["max_steps"] > cap:
-            most = cap / steps_per_pass(train_rows)
+            most = cap / steps_per_pass(total_rows)
+            row_desc = f"{train_rows}+{rehearsal_rows} rehearsal" if rehearsal_rows else f"{train_rows}"
             raise RecipeError(
-                f"epochs={params['epochs']:g} over {train_rows} rows needs {params['max_steps']} steps; "
+                f"epochs={params['epochs']:g} over {row_desc} rows needs {params['max_steps']} steps; "
                 f"operator cap is {cap} steps (at most {most:.2f} epochs for this selection)",
                 refused=True,
             )
@@ -155,10 +179,16 @@ def resolve_recipe(
     if params["max_steps"] > cap:
         raise RecipeError(f"max_steps={params['max_steps']} exceeds operator cap {cap}", refused=True)
     params.setdefault("lora_alpha", params.get("lora_rank", 32))
+    if "warmup_steps" not in params:
+        params["warmup_steps"] = min(5, max(1, params["max_steps"] // 10)) if params["max_steps"] > 1 else 0
+    if total_rows:
+        params["gradient_accumulation_steps"] = effective_grad_accum(total_rows)
     recipe = {"method": method, "params": params, "overrides": sorted(overrides)}
     if train_rows:
         recipe["train_rows"] = train_rows
-        recipe["passes_per_example"] = passes_per_example(params["max_steps"], train_rows)
+        if rehearsal_rows:
+            recipe["rehearsal_rows"] = rehearsal_rows
+        recipe["passes_per_example"] = passes_per_example(params["max_steps"], total_rows)
     return recipe
 
 
@@ -172,12 +202,13 @@ def train_sft_kwargs(config: Config, recipe: dict[str, Any]) -> dict[str, Any]:
         "learning_rate": p.get("learning_rate", 2e-4),
         "num_train_epochs": p.get("num_train_epochs", 1),  # operator config only (rehearsal variety)
         "per_device_train_batch_size": BATCH_SIZE,
-        "gradient_accumulation_steps": GRAD_ACCUM,
+        "gradient_accumulation_steps": p.get("gradient_accumulation_steps", GRAD_ACCUM),
         "lora_rank": p.get("lora_rank", 32),
         "lora_alpha": p["lora_alpha"],
         "warmup_steps": p.get("warmup_steps", 5),
         "seed": p.get("seed", 42),
         "export_format": "lora",
+        "synthesize_thinking": config.synthesize_thinking,
     }
     if recipe["method"] == "asft":
         kwargs["asft_mode"] = "asft"
@@ -187,7 +218,8 @@ def train_sft_kwargs(config: Config, recipe: dict[str, Any]) -> dict[str, Any]:
             # without ASFT's full-vocabulary logits.
             kwargs.update(inner_loss="dft", dft_impl="fused")
             del kwargs["asft_mode"], kwargs["asft_kl_weight"]
-    if config.operator.rehearsal_dataset and config.operator.rehearsal_rows_per_epoch > 0:
+    reh_rows = recipe.get("rehearsal_rows") or rehearsal_rows_per_pass(config, recipe.get("train_rows", 0))
+    if config.operator.rehearsal_dataset and reh_rows > 0:
         kwargs["rehearsal_dataset"] = config.operator.rehearsal_dataset
-        kwargs["rehearsal_rows_per_epoch"] = config.operator.rehearsal_rows_per_epoch
+        kwargs["rehearsal_rows_per_epoch"] = reh_rows
     return kwargs

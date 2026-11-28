@@ -87,6 +87,50 @@ def test_recent_sessions_counts_sessions_the_agent_already_decided_on():
     assert ids == []  # s3 is the most recent session, not s2
 
 
+def test_multi_bucket_policy_mixes_recent_and_historical_without_crowding():
+    pool = _pool(
+        ("core", {"tags": ["core"], "priority": 0.9, "session": "s1"}),
+        ("old", {"tags": ["misc"], "priority": 0.1, "session": "s1"}),
+        ("r1", {"tags": ["chat"], "priority": 0.3, "session": "s2"}),
+        ("r2", {"tags": ["chat"], "priority": 0.3, "session": "s3"}),
+    )
+    policy = validate_policy({
+        "buckets": [
+            {"name": "recent", "include": [{"recent_sessions": 1}], "order_by": "recent", "limit": 1},
+            {"name": "core", "include": [{"tags_any": ["core"]}], "order_by": "priority", "limit": 1},
+        ]
+    })
+    selected, excluded = _select(policy, pool)
+    assert selected == ["r2", "core"]
+    assert len(excluded) == 2
+
+
+def test_buckets_cannot_mix_with_top_level_include():
+    with pytest.raises(PolicyError, match="unknown policy keys with 'buckets'"):
+        validate_policy({"buckets": [{"order_by": "recent"}], "include": [{"min_priority": 0.5}]})
+
+
+def test_times_trained_predicates(home, cli, write_json):
+    from afterlife.selection import select
+    from afterlife.store import Store
+
+    _, out = cli("add", "--file", write_json([experience("a"), experience("b", session="s2")]))
+    a, b = out["added"]
+    run_dir = home / "runs" / "run-1"
+    (run_dir / "adapter").mkdir(parents=True)
+    Store(home).write_json(run_dir / "manifest.json", {
+        "run_id": "run-1", "created_at": "2026-01-01T00:00:00Z", "status": "ready",
+        "recipe": {"method": "asft"}, "selection": {"counts": {"train": 1}},
+    })
+    Store(home).write_json(run_dir / "selection.json", {"train_ids": [a]})
+
+    cli("policy", "set", "--file", write_json({"include": [{"min_times_trained": 1}]}))
+    assert [e["experience_id"] for e in select(Store(home))["selected"]] == [a]
+
+    cli("policy", "set", "--file", write_json({"include": [{"max_times_trained": 0}]}))
+    assert [e["experience_id"] for e in select(Store(home))["selected"]] == [b]
+
+
 def test_same_second_ties_go_to_the_later_record():
     pool = _pool(("old", {"session": "s1"}), ("new", {"session": "s2"}))
     for e in pool:

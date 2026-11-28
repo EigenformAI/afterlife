@@ -125,6 +125,8 @@ class Store:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
+    _locked = locked
+
     def append(self, path: Path, record: dict[str, Any]) -> None:
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with self.locked(), open(path, "a", encoding="utf-8") as handle:

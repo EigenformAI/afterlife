@@ -96,6 +96,30 @@ def test_context_budget_drops_oldest_exchanges(home, cli, tmp_path):
     assert last[0]["content"].startswith("q3") and len(last) == 4  # 6 messages would be 323 chars
 
 
+def test_import_skips_tool_call_turns_as_targets(home, cli, tmp_path):
+    session = [
+        {"role": "user", "content": "check x"},
+        {"role": "assistant", "content": "Let me check.", "tool_calls": [{"id": "c1", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "42"},
+    ]
+    code, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
+    assert code == 0 and out["added"] == [] and out["exchanges_without_answer"] == 1
+
+
+def test_import_preserves_reasoning_content_and_inline_think(home, cli, tmp_path):
+    session = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning_content": "step 1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "<think>step 2</think>\na2"},
+    ]
+    code, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
+    assert code == 0 and len(out["added"]) == 2
+    first, second = (_messages(home, e) for e in out["added"])
+    assert first[-1]["reasoning"] == "step 1" and first[-1]["content"] == "a1"
+    assert second[-1]["reasoning"] == "step 2" and second[-1]["content"] == "a2"
+
+
 def test_session_tool_definitions_come_along_unless_tools_are_dropped(tmp_path):
     from afterlife.importer import load_sessions, session_experiences
 

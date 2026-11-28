@@ -63,6 +63,8 @@ def messages_text(messages: list[dict[str, Any]]) -> str:
     parts = []
     for m in messages:
         parts.append(str(m.get("content", "")))
+        if m.get("reasoning"):
+            parts.append(str(m["reasoning"]))
         if m.get("tool_calls"):
             parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
     return "\n".join(parts)
@@ -81,6 +83,11 @@ def check_messages(messages: Any) -> list[str]:
             problems.append(f"messages[{i}].role must be one of {sorted(ROLES)}")
         if not isinstance(m.get("content"), str):
             problems.append(f"messages[{i}].content must be a string")
+        if "reasoning" in m:
+            if not isinstance(m["reasoning"], str):
+                problems.append(f"messages[{i}].reasoning must be a string")
+            elif m.get("role") != "assistant":
+                problems.append(f"messages[{i}]: only assistant turns can have reasoning")
         if "tool_calls" in m and (m.get("role") != "assistant" or not isinstance(m["tool_calls"], list)):
             problems.append(f"messages[{i}].tool_calls must be a list on an assistant turn")
         if "train" in m and not isinstance(m["train"], bool):
@@ -95,6 +102,10 @@ def check_messages(messages: Any) -> list[str]:
     for i in target_turns(messages):
         if not messages[i]["content"].strip():
             problems.append(f"messages[{i}] is a training target but empty")
+        if messages[i].get("tool_calls"):
+            problems.append(
+                f"messages[{i}] is a training target with tool_calls (tool calls are context only, not training targets)"
+            )
         if not any(m["role"] == "user" for m in messages[:i]):
             problems.append(f"messages[{i}] is a training target with no user turn before it")
     if not any(m.get("train") for m in messages) and messages[-1]["role"] != "assistant":
@@ -125,6 +136,8 @@ def dedup_key(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
             "role": m["role"],
             "content": " ".join(unicodedata.normalize("NFKC", m["content"]).lower().split()),
             "train": i in targets,
+            **({"reasoning": " ".join(unicodedata.normalize("NFKC", m["reasoning"]).lower().split())}
+               if m.get("reasoning") else {}),
             **{k: m[k] for k in MESSAGE_EXTRAS if k in m},
         }
         for i, m in enumerate(messages)

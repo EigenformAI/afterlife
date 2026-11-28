@@ -88,3 +88,32 @@ def test_rehearsal_fraction_computes_ratio_of_total(home):
     recipe = resolve_recipe(config, "sft", {}, train_rows=85, rehearsal_rows=reh)
     assert recipe["rehearsal_rows"] == 15
     assert train_sft_kwargs(config, recipe)["rehearsal_rows_per_epoch"] == 15
+
+
+def test_asft_without_kl_runs_as_fused_dft(tmp_path):
+    from afterlife.config import load_config, render_default_config
+    from afterlife.recipes import resolve_recipe, train_sft_kwargs
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(render_default_config())
+    config = load_config(cfg)
+    kwargs = train_sft_kwargs(config, resolve_recipe(config, "asft", {"asft_kl_weight": 0.0}))
+    assert kwargs["inner_loss"] == "dft" and kwargs["dft_impl"] == "fused" and "asft_mode" not in kwargs
+    assert train_sft_kwargs(config, resolve_recipe(config, "asft", {}))["inner_loss"] == "asft"
+
+
+def test_operator_limits_are_refusals_not_input_errors(tmp_path):
+    import pytest
+
+    from afterlife.config import load_config, render_default_config
+    from afterlife.recipes import RecipeError, resolve_recipe
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(render_default_config())
+    config = load_config(cfg)
+    with pytest.raises(RecipeError) as exc:
+        resolve_recipe(config, "sft", {"max_steps": 10_000})
+    assert exc.value.refused
+    with pytest.raises(RecipeError) as exc:
+        resolve_recipe(config, "sft", {"learning_rate": 5.0})
+    assert not exc.value.refused

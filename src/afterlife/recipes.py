@@ -51,7 +51,11 @@ PARAM_BOUNDS: dict[str, tuple[type, float, float, tuple[str, ...] | None]] = {
 
 
 class RecipeError(Exception):
-    pass
+    """A recipe that can't run. ``refused`` marks the operator's limits, as opposed to bad input."""
+
+    def __init__(self, message: str, *, refused: bool = False) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 def effective_grad_accum(train_rows: int | None) -> int:
@@ -140,7 +144,7 @@ def resolve_recipe(
     if method not in METHODS:
         raise RecipeError(f"unknown method {method!r}; choose from {', '.join(METHODS)}")
     if method not in config.operator.allowed_methods:
-        raise RecipeError(f"method {method!r} is disabled by the operator")
+        raise RecipeError(f"method {method!r} is disabled by the operator", refused=True)
 
     params: dict[str, Any] = dict(config.methods.get(method, {}))
     for key, value in overrides.items():
@@ -168,11 +172,12 @@ def resolve_recipe(
             row_desc = f"{train_rows}+{rehearsal_rows} rehearsal" if rehearsal_rows else f"{train_rows}"
             raise RecipeError(
                 f"epochs={params['epochs']:g} over {row_desc} rows needs {params['max_steps']} steps; "
-                f"operator cap is {cap} steps (at most {most:.2f} epochs for this selection)"
+                f"operator cap is {cap} steps (at most {most:.2f} epochs for this selection)",
+                refused=True,
             )
     params.setdefault("max_steps", 100)
     if params["max_steps"] > cap:
-        raise RecipeError(f"max_steps={params['max_steps']} exceeds operator cap {cap}")
+        raise RecipeError(f"max_steps={params['max_steps']} exceeds operator cap {cap}", refused=True)
     params.setdefault("lora_alpha", params.get("lora_rank", 32))
     if "warmup_steps" not in params:
         params["warmup_steps"] = min(5, max(1, params["max_steps"] // 10)) if params["max_steps"] > 1 else 0
@@ -208,6 +213,11 @@ def train_sft_kwargs(config: Config, recipe: dict[str, Any]) -> dict[str, Any]:
     if recipe["method"] == "asft":
         kwargs["asft_mode"] = "asft"
         kwargs["asft_kl_weight"] = p.get("asft_kl_weight", 0.1)
+        if kwargs["asft_kl_weight"] == 0:
+            # ASFT without its KL anchor is DFT; the fused DFT path gets there
+            # without ASFT's full-vocabulary logits.
+            kwargs.update(inner_loss="dft", dft_impl="fused")
+            del kwargs["asft_mode"], kwargs["asft_kl_weight"]
     reh_rows = recipe.get("rehearsal_rows") or rehearsal_rows_per_pass(config, recipe.get("train_rows", 0))
     if config.operator.rehearsal_dataset and reh_rows > 0:
         kwargs["rehearsal_dataset"] = config.operator.rehearsal_dataset

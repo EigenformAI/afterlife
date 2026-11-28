@@ -129,3 +129,18 @@ def test_times_trained_predicates(home, cli, write_json):
 
     cli("policy", "set", "--file", write_json({"include": [{"max_times_trained": 0}]}))
     assert [e["experience_id"] for e in select(Store(home))["selected"]] == [b]
+
+
+def test_same_second_ties_go_to_the_later_record():
+    pool = _pool(("old", {"session": "s1"}), ("new", {"session": "s2"}))
+    for e in pool:
+        e["created_at"] = "2026-01-01T00:00:00Z"  # one batch, one second
+    assert _select({"include": [{"recent_sessions": 1}]}, pool)[0] == ["new"]
+    assert _select({"order_by": "recent"}, pool)[0] == ["new", "old"]
+
+
+def test_random_order_depends_on_the_seed():
+    pool = _pool(*POOL)
+    for i, e in enumerate(pool):
+        e["experience_id"] = f"exp-{i}"  # fixed ids: random ones make the two orders coincide 1 time in 24
+    assert _select({"order_by": "random", "seed": 1}, pool)[0] != _select({"order_by": "random", "seed": 2}, pool)[0]

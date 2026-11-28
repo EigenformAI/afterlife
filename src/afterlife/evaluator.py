@@ -34,11 +34,36 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
 def load_probes(store_root: Path) -> list[dict[str, Any]]:
+    """Shipped regression probes, then the agent's. Every probe gets a unique id.
+
+    An agent probe reusing an id (a shipped one, or its own) gets a source
+    prefix and a counter, so its answers can never land under another prompt.
+    """
     shipped = resources.files("afterlife").joinpath("data/probes.jsonl").read_text(encoding="utf-8")
-    probes = [dict(json.loads(l), source="regression") for l in shipped.splitlines() if l.strip()]
-    probes += [dict(p, source="agent") for p in _read_jsonl(store_root / "probes.jsonl")]
-    return [p for p in probes if isinstance(p.get("prompt"), str)]
+    raw = [(json.loads(l), "regression") for l in shipped.splitlines() if l.strip()]
+    raw += [(p, "agent") for p in _read_jsonl(store_root / "probes.jsonl")]
+    probes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for p, source in raw:
+        if not isinstance(p, dict) or not isinstance(p.get("prompt"), str):
+            continue
+        pid = str(p.get("id") or f"{source}-{len(probes)}")
+        if pid in seen:
+            n, base = 2, f"{source}:{pid}"
+            pid = base
+            while pid in seen:
+                pid, n = f"{base}-{n}", n + 1
+        seen.add(pid)
+        probes.append(dict(p, id=pid, source=source))
+    return probes
 
 
 def _completion_nll_rows(
@@ -47,13 +72,18 @@ def _completion_nll_rows(
     """(mean NLL, completion tokens) per row; None where nothing was scored."""
     import torch
 
-    from afterlife.trainer.qlora import _build_completion_only_labels, _build_query_response_sft_row
+    from afterlife.trainer.qlora import _build_completion_only_labels, _fit_sft_row
 
     out_rows: list[tuple[float, int] | None] = []
     for row in rows[:max_rows]:
-        enc = _build_query_response_sft_row(tokenizer, raw_response=row["raw_response"], context=_context(row))
-        ids = enc["input_ids"][:max_seq_length]
-        labels = _build_completion_only_labels(input_ids=ids, completion_mask=enc["completion_mask"][:max_seq_length])
+        # Fitted exactly as in training: old turns trimmed, the answer kept whole.
+        enc = _fit_sft_row(tokenizer, prompt=None, raw_response=row["raw_response"], context=_context(row),
+                           max_seq_length=max_seq_length, stats={}, tools=row.get("tools"))
+        if enc is None:
+            out_rows.append(None)
+            continue
+        ids = enc["input_ids"]
+        labels = _build_completion_only_labels(input_ids=ids, completion_mask=enc["completion_mask"])
         n = sum(1 for l in labels[1:] if l != -100)
         if n == 0:
             out_rows.append(None)
@@ -116,9 +146,13 @@ def has_thinking_switch(tokenizer: Any) -> bool:
 
 
 def _generate(
-    model: Any, tokenizer: Any, conversations: list[list[dict[str, str]]], max_new_tokens: int,
+    model: Any,
+    tokenizer: Any,
+    conversations: list[tuple[list[dict[str, Any]], list | None]],
+    max_new_tokens: int,
     **template_kwargs: Any,
 ) -> list[str]:
+    """Greedy answers to (messages, tool definitions) pairs."""
     import torch
 
     text_tok = getattr(tokenizer, "tokenizer", tokenizer)
@@ -129,8 +163,11 @@ def _generate(
     outputs: list[str] = []
     for i in range(0, len(conversations), PROBE_BATCH_SIZE):
         batch = [
-            tokenizer.apply_chat_template(c, tokenize=False, add_generation_prompt=True, **template_kwargs)
-            for c in conversations[i : i + PROBE_BATCH_SIZE]
+            tokenizer.apply_chat_template(
+                c, tokenize=False, add_generation_prompt=True,
+                **({"tools": t} if t else {}), **template_kwargs,
+            )
+            for c, t in conversations[i : i + PROBE_BATCH_SIZE]
         ]
         inputs = text_tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
         with torch.no_grad():
@@ -184,9 +221,15 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     max_seq = manifest["train_sft_kwargs"]["max_seq_length"]
 
     variants: dict[str, Path | None] = {"base": None}
-    prev = manifest.get("active_at_request")
+    skipped: dict[str, str] = {}
+    prev = manifest.get("active_at_run", manifest.get("active_at_request"))  # older manifests
     if prev and (store_root / "runs" / prev / "adapter").is_dir():
-        variants["current"] = store_root / "runs" / prev / "adapter"
+        prev_manifest = _read_json(store_root / "runs" / prev / "manifest.json")
+        if prev_manifest.get("base_model", manifest["base_model"]) != manifest["base_model"]:
+            # Its weights belong to another base; loading them here would compare nonsense.
+            skipped["current"] = f"{prev} was trained on {prev_manifest['base_model']}"
+        else:
+            variants["current"] = store_root / "runs" / prev / "adapter"
     variants["updated"] = run_dir / "adapter"
 
     model, tokenizer = _load_base_model(manifest["base_model"], max_seq_length=max_seq)
@@ -205,11 +248,27 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     train_rows = _read_jsonl(run_dir / "train.jsonl")
     heldout_rows = _read_jsonl(run_dir / "heldout.jsonl")
     probes = load_probes(store_root)
-    recall_rows = _sample_recall_rows(train_rows, eval_cfg.recall_rows)
+    # One training turn per experience, evenly spaced across the training set.
+    # Each is asked with the context it was trained on (oldest turns trimmed to fit the window);
+    # rows too long to train on are skipped here too.
+    from afterlife.trainer.qlora import _fit_sft_row
+
+    fitted_recall: list[dict[str, Any]] = []
+    seen_eids: set[str] = set()
+    for i, row in enumerate(train_rows):
+        eid = row.get("experience_id") or f"row:{i}"
+        if eid in seen_eids:
+            continue
+        fitted: list[dict[str, Any]] = []
+        if _fit_sft_row(tokenizer, prompt=None, raw_response=row["raw_response"], context=_context(row),
+                        max_seq_length=max_seq, stats={}, tools=row.get("tools"), fitted_context=fitted):
+            seen_eids.add(eid)
+            fitted_recall.append({**row, "messages": fitted})
+    recall_rows = _sample_recall_rows(fitted_recall, eval_cfg.recall_rows)
 
     losses: dict[str, dict[str, float | None]] = {}
     train_scored: dict[str, list[tuple[float, int] | None]] = {}
-    answers: dict[str, dict[str, Any]] = {p.get("id", str(i)): {} for i, p in enumerate(probes)}
+    answers: list[dict[str, Any]] = [{} for _ in probes]
     recall_answers: list[dict[str, Any]] = [{} for _ in recall_rows]
     n_loss = eval_cfg.max_loss_rows
     # Answers keyed "<variant>" (template default) and, for thinking models,
@@ -224,12 +283,12 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
                 "heldout": _mean(_completion_nll_rows(model, tokenizer, heldout_rows, max_seq, n_loss)),
                 "train": _mean(train_scored[name]),
             }
-            conversations = [[{"role": "user", "content": p["prompt"]}] for p in probes]
-            conversations += [_context(r) for r in recall_rows]
+            conversations = [([{"role": "user", "content": p["prompt"]}], None) for p in probes]
+            conversations += [(_context(r), r.get("tools")) for r in recall_rows]
             for suffix, kwargs in modes:
                 texts = _generate(model, tokenizer, conversations, eval_cfg.probe_max_new_tokens, **kwargs)
-                for i, (p, text) in enumerate(zip(probes, texts)):
-                    answers[p.get("id", str(i))][name + suffix] = split_thinking(text)
+                for slot, text in zip(answers, texts):
+                    slot[name + suffix] = split_thinking(text)
                 for slot, text in zip(recall_answers, texts[len(probes):]):
                     slot[name + suffix] = split_thinking(text)
 
@@ -255,7 +314,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         "heldout_rows": len(heldout_rows),
         "probes": len(probes),
         "probes_unfinished": {
-            key: sum(1 for a in answers.values() if a.get(key, {}).get("answer") == "")
+            key: sum(1 for a in answers if a.get(key, {}).get("answer") == "")
             for key in answer_keys
         },
         "recall_unfinished": {
@@ -265,16 +324,21 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         "recall_hidden_by_thinking": _recall_hidden_by_thinking(recall_answers) if len(modes) > 1 else 0,
         "probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
         "probed_without_thinking": len(modes) > 1,
-        # The 4-bit training checkpoint is what's evaluated; vLLM serves the
-        # full-precision serve_model, so a half-learned memory can differ there.
-        "evaluated_model": manifest["base_model"],
+        "evaluated_on": manifest["base_model"],
+        "served_on": manifest.get("serve_model"),
         "note": "Negative loss change = updated adapter predicts those memories better. Lower loss "
         "does not always mean recall: compare the recall answers with their targets, and read the "
-        "probe answers for regressions, before activating.",
+        "probe answers for regressions, before activating. Answers come from the training "
+        "checkpoint (evaluated_on); the served model (served_on) can answer borderline prompts "
+        "differently.",
     }
     report = {
         "run_id": manifest["run_id"],
         "variants": {k: (str(v) if v else None) for k, v in variants.items()},
+        "variants_skipped": skipped,
+        # Read from config.toml when the eval ran, not when the run was requested.
+        "eval_settings": {"probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
+                          "max_loss_rows": eval_cfg.max_loss_rows, "recall_rows": eval_cfg.recall_rows},
         "summary": summary,
         "memories": memories,
         "recall": [
@@ -283,9 +347,8 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             for r, a in zip(recall_rows, recall_answers)
         ],
         "probes": [
-            {"id": p.get("id", str(i)), "source": p["source"], "prompt": p["prompt"],
-             "answers": answers[p.get("id", str(i))]}
-            for i, p in enumerate(probes)
+            {"id": p["id"], "source": p["source"], "prompt": p["prompt"], "answers": a}
+            for p, a in zip(probes, answers)
         ],
     }
     (run_dir / "eval.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

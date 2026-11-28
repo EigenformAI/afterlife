@@ -482,13 +482,16 @@ def _is_gemma_vlm_processor(tokenizer: Any) -> bool:
 
 
 def _encode_text(tokenizer: Any, text: str) -> dict[str, list[int]]:
+    # Afterlife: text here is already rendered by the chat template, which adds
+    # any BOS itself. Adding special tokens again would double it on tokenizers
+    # that also prepend BOS, and differ from probe generation (evaluator.py).
     try:
-        encoded = tokenizer(text=text, truncation=False, padding=False)
+        encoded = tokenizer(text=text, truncation=False, padding=False, add_special_tokens=False)
     except Exception:  # noqa: BLE001 - VLM processors and text tokenizers differ here.
         text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         if text_tokenizer is tokenizer:
             raise
-        encoded = text_tokenizer(text, truncation=False, padding=False)
+        encoded = text_tokenizer(text, truncation=False, padding=False, add_special_tokens=False)
 
     row: dict[str, list[int]] = {}
     for key in SEQUENCE_FEATURE_KEYS:
@@ -539,6 +542,7 @@ def _build_query_response_sft_row(
     prompt: str | None = None,
     raw_response: str,
     context: Sequence[dict[str, Any]] | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
     reasoning: str | None = None,
 ) -> dict[str, Any]:
     # Afterlife: render the conversation with the model's own chat template, so
@@ -546,6 +550,33 @@ def _build_query_response_sft_row(
     # is supplied and the chat template renders it (thinking models), include the
     # reasoning block in the completion mask; non-thinking models ignore
     # `reasoning_content` and fall through to answer-only masking.
+    row = _answer_only_sft_row(
+        tokenizer, prompt=prompt, raw_response=raw_response, context=context, tools=tools, reasoning=reasoning
+    )
+    if row is not None:
+        return row
+    return _build_query_response_sft_row_nsl(
+        tokenizer, prompt=prompt, raw_response=raw_response, context=context, tools=tools
+    )
+
+
+def _template_kwargs(tools: Sequence[dict[str, Any]] | None) -> dict[str, Any]:
+    # Afterlife: tool definitions go to the template, which renders them into the
+    # prompt as it does at inference. Only passed when present, since not every
+    # template accepts the argument.
+    return {"tools": list(tools)} if tools else {}
+
+
+def _answer_only_sft_row(
+    tokenizer: Any,
+    *,
+    prompt: str | None = None,
+    raw_response: str,
+    context: Sequence[dict[str, Any]] | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
+    reasoning: str | None = None,
+) -> dict[str, Any] | None:
+    """The answer/reasoning masked row, or None when the response can't be located on a token boundary."""
     messages = _context_messages(prompt, context)
     assistant_msg: dict[str, Any] = {"role": "assistant", "content": raw_response}
     if reasoning and reasoning.strip():
@@ -554,6 +585,7 @@ def _build_query_response_sft_row(
         messages + [assistant_msg],
         tokenize=False,
         add_generation_prompt=False,
+        **_template_kwargs(tools),
     )
     ans_start = full_text.rfind(raw_response) if raw_response else -1
     start = ans_start
@@ -579,9 +611,7 @@ def _build_query_response_sft_row(
             )
             row["length"] = len(input_ids)
             return row
-    return _build_query_response_sft_row_nsl(
-        tokenizer, prompt=prompt, raw_response=raw_response, context=context
-    )
+    return None
 
 
 def _build_query_response_sft_row_nsl(
@@ -590,6 +620,7 @@ def _build_query_response_sft_row_nsl(
     prompt: str | None = None,
     raw_response: str,
     context: Sequence[dict[str, Any]] | None = None,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     # Render the masked-prompt boundary WITHOUT the generation prompt. Gemma 4's
     # chat template, with add_generation_prompt=True, appends a "thinking channel"
@@ -606,11 +637,13 @@ def _build_query_response_sft_row_nsl(
         messages,
         tokenize=False,
         add_generation_prompt=False,
+        **_template_kwargs(tools),
     )
     full_text = tokenizer.apply_chat_template(
         messages + [{"role": "assistant", "content": raw_response}],
         tokenize=False,
         add_generation_prompt=False,
+        **_template_kwargs(tools),
     )
 
     prompt_ids = _tokenize_text(tokenizer, prompt_text)
@@ -828,14 +861,89 @@ def _synthesize_missing_reasoning(
             p["reasoning"] = thought.strip()
 
 
+def _completion_fits(row: dict[str, Any], max_seq_length: int | None) -> bool:
+    # Afterlife: the whole completion (answer and end-of-turn marker) must fit.
+    # The collator keeps the first max_seq_length tokens, so a row whose answer
+    # runs past the window would teach an answer that never stops.
+    if max_seq_length is None:
+        return True
+    mask = _as_1d_int_list(row["completion_mask"], key="completion_mask")
+    last = max((i for i, m in enumerate(mask) if m), default=-1)
+    return 0 <= last < max_seq_length
+
+
+def _drop_oldest_turn(context: list[dict[str, Any]]) -> bool:
+    """Drop the oldest exchange, keeping leading system messages and starting on a user turn."""
+    n_system = next((i for i, m in enumerate(context) if m.get("role") != "system"), len(context))
+    rest = context[n_system:]
+    if len(rest) <= 1:
+        return False
+    rest = rest[1:]
+    while rest and rest[0].get("role") != "user":
+        rest = rest[1:]
+    if not rest:
+        return False
+    context[n_system:] = rest
+    return True
+
+
+def _fit_sft_row(
+    tokenizer: Any,
+    *,
+    prompt: str | None,
+    raw_response: str,
+    context: Sequence[dict[str, Any]] | None,
+    max_seq_length: int | None,
+    stats: dict[str, int],
+    tools: Sequence[dict[str, Any]] | None = None,
+    fitted_context: list[dict[str, Any]] | None = None,
+    reasoning: str | None = None,
+) -> dict[str, Any] | None:
+    """Build one masked row that fits the window, or None (counted in ``stats``).
+
+    Too-long rows lose their oldest turns, not their answer. A row that cannot
+    be masked at all is skipped rather than failing the whole run. Pass a list
+    as ``fitted_context`` to get the (possibly trimmed) context that was used.
+    """
+    context = list(context) if context is not None else None
+    trimmed = False
+    while True:
+        row = _answer_only_sft_row(
+            tokenizer, prompt=prompt, raw_response=raw_response, context=context, tools=tools, reasoning=reasoning
+        )
+        fallback = row is None
+        if fallback:
+            try:
+                row = _build_query_response_sft_row_nsl(
+                    tokenizer, prompt=prompt, raw_response=raw_response, context=context, tools=tools
+                )
+            except ValueError:
+                stats["unmaskable"] = stats.get("unmaskable", 0) + 1
+                return None
+        if _completion_fits(row, max_seq_length):
+            if fallback:
+                stats["mask_fallback"] = stats.get("mask_fallback", 0) + 1
+            if trimmed:
+                stats["context_trimmed"] = stats.get("context_trimmed", 0) + 1
+            if fitted_context is not None and context is not None:
+                fitted_context[:] = context
+            return row
+        if context is None or not _drop_oldest_turn(context):
+            stats["too_long"] = stats.get("too_long", 0) + 1
+            return None
+        trimmed = True
+
+
 def _load_self_generated_sft_rows(
     training_data_paths: Sequence[Path],
     tokenizer: Any,
     *,
     max_seq_length: int | None = None,
+    row_stats: dict[str, int] | None = None,
     base_model_for_thinking: Any | None = None,
 ) -> list[dict[str, Any]]:
     payloads: list[dict[str, Any]] = []
+    stats = row_stats if row_stats is not None else {}
     for training_data_path in training_data_paths:
         resolved_path = Path(training_data_path).expanduser().resolve()
         with open(resolved_path, "r", encoding="utf-8") as handle:
@@ -862,44 +970,52 @@ def _load_self_generated_sft_rows(
                     "raw_response": raw_response,
                     "messages": context,
                     "reasoning": payload.get("reasoning"),
+                    "tools": payload.get("tools"),
                 })
 
     if base_model_for_thinking is not None and payloads:
         _synthesize_missing_reasoning(base_model_for_thinking, tokenizer, payloads)
 
     rows: list[dict[str, Any]] = []
-    dropped_fully_truncated = 0
     for payload in payloads:
-        # Keep one full-conversation encoding to avoid the Gemma 4
-        # prompt/completion concat crash, but attach an explicit mask so
-        # only response tokens contribute to the loss.
-        row = _build_query_response_sft_row(
-            tokenizer,
-            prompt=payload["prompt"],
-            raw_response=payload["raw_response"],
-            context=payload["messages"],
+        tools = payload.get("tools")  # Afterlife: tool definitions shown to the model
+        row = _fit_sft_row(
+            tokenizer, prompt=payload["prompt"], raw_response=payload["raw_response"],
+            context=payload["messages"], max_seq_length=max_seq_length, stats=stats,
+            tools=tools if isinstance(tools, list) else None,
             reasoning=payload.get("reasoning"),
         )
-        # Drop rows whose prompt alone fills the sequence window: after the
-        # collator truncates to the first max_seq_length tokens, no response
-        # token survives, so every label is IGNORE_INDEX. Such a row carries
-        # zero training signal and, alone in a batch (bs=1), divides the loss
-        # by zero valid tokens -> nan that poisons gradient accumulation.
-        if not _completion_survives_truncation(
-            row,
-            max_seq_length=max_seq_length,
-        ):
-            dropped_fully_truncated += 1
-            continue
-        rows.append(row)
+        if row is not None:
+            rows.append(row)
 
-    if dropped_fully_truncated:
+    stats["kept"] = len(rows)
+    if stats.get("too_long"):
         logger.warning(
-            "Dropped {} self-generated SFT row(s) whose response is fully truncated "
-            "at max_seq_length={} (prompt alone fills the window); kept {}.",
-            dropped_fully_truncated,
+            "Dropped {} row(s) whose answer doesn't fit max_seq_length={} even with "
+            "older turns removed; kept {}.",
+            stats["too_long"],
             max_seq_length,
             len(rows),
+        )
+    if stats.get("context_trimmed"):
+        logger.warning(
+            "{} row(s) were longer than max_seq_length={}; their oldest turns were "
+            "dropped so the answer fits.",
+            stats["context_trimmed"],
+            max_seq_length,
+        )
+    if stats.get("unmaskable"):
+        logger.warning(
+            "Skipped {} row(s) whose prompt is not a token prefix of the full "
+            "conversation under this chat template.",
+            stats["unmaskable"],
+        )
+    if stats.get("mask_fallback"):
+        logger.warning(
+            "{} row(s) could not be masked to the answer alone (response text not on a "
+            "token boundary in the rendered template); their loss also covers the "
+            "assistant-turn scaffold, e.g. an empty <think></think> block.",
+            stats["mask_fallback"],
         )
     return rows
 
@@ -1001,16 +1117,18 @@ def _load_rehearsal_sft_rows(
 
         epoch_rows: list[dict[str, Any]] = []
         for text in selected_texts:
-            excerpt = text[:prompt_chars].rstrip()
-            row_prompt = prompt.rstrip()
-            if excerpt:
-                row_prompt += f":\n\n{excerpt}"
-            else:
-                row_prompt += "."
+            # Afterlife: the target is what follows the excerpt, not the whole
+            # passage, so "continue" is the task actually trained. The excerpt
+            # is at most half the passage, so short passages still leave a
+            # continuation to learn.
+            excerpt = text[: min(prompt_chars, len(text) // 2)].rstrip()
+            continuation = text[len(excerpt):].strip()
+            if not excerpt or not continuation:
+                continue
             row = _build_query_response_sft_row(
                 tokenizer,
-                prompt=row_prompt,
-                raw_response=text,
+                prompt=f"{prompt.rstrip()}:\n\n{excerpt}",
+                raw_response=continuation,
             )
             if not _completion_survives_truncation(
                 row,
@@ -1047,6 +1165,7 @@ def _load_sft_dataset(
     rehearsal_prompt: str = "Continue the following passage",
     rehearsal_prompt_chars: int = 256,
     rehearsal_max_chars: int = 2048,
+    row_stats: dict[str, int] | None = None,
     base_model_for_thinking: Any | None = None,
 ) -> Any:
     """Load generation JSONL files plus optional rehearsal rows into an SFT Dataset."""
@@ -1058,6 +1177,7 @@ def _load_sft_dataset(
         training_data_paths,
         tokenizer,
         max_seq_length=max_seq_length,
+        row_stats=row_stats,
         base_model_for_thinking=base_model_for_thinking,
     )
 
@@ -1145,6 +1265,21 @@ def train_sft(
             "Training checkpointing is only supported for LoRA adapter exports. "
             "Use export_format='lora' for checkpointed runs, then perform any "
             "larger merged_16bit or GGUF export from the final adapter."
+        )
+
+    # Afterlife: reject or flag ASFT settings before the model loads, not at the first step.
+    if inner_loss == "asft" and asft_normalize_by == "weights" and asft_mode not in ("dft", "asft"):
+        raise ValueError(
+            f"asft_normalize_by='weights' needs DFT weights, which asft_mode={asft_mode!r} "
+            "does not compute; use 'tokens', or asft_mode 'dft' or 'asft'."
+        )
+    if inner_loss == "asft" and (asft_streaming != "off" or asft_ref_microbatch_size is not None):
+        logger.warning(
+            "asft_streaming={} / asft_ref_microbatch_size={} have no effect: the reference "
+            "forward always runs in full and only the KL is chunked (asft_seq_chunk_size). "
+            "These settings are kept for NSL2 compatibility and may be removed.",
+            asft_streaming,
+            asft_ref_microbatch_size,
         )
 
     if inner_loss == "dft" and dft_impl == "fused":
@@ -1252,9 +1387,11 @@ def train_sft(
     resolved_training_paths = [
         str(Path(path).expanduser().resolve()) for path in training_data_paths
     ]
+    row_stats: dict[str, int] = {}  # Afterlife: recorded in training_info.json
     dataset = _load_sft_dataset(
         [Path(path) for path in resolved_training_paths],
         tokenizer,
+        row_stats=row_stats,
         max_seq_length=max_seq_length,
         virtual_epochs=num_train_epochs,
         rehearsal_dataset=rehearsal_dataset,
@@ -1377,6 +1514,7 @@ def train_sft(
     )
     metadata: dict[str, Any] = {
         "base_model": base_model,
+        "row_stats": row_stats,
         "max_steps": max_steps,
         "configured_num_train_epochs": num_train_epochs,
         "virtual_epochs": num_train_epochs,

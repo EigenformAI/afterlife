@@ -118,3 +118,16 @@ def test_import_preserves_reasoning_content_and_inline_think(home, cli, tmp_path
     first, second = (_messages(home, e) for e in out["added"])
     assert first[-1]["reasoning"] == "step 1" and first[-1]["content"] == "a1"
     assert second[-1]["reasoning"] == "step 2" and second[-1]["content"] == "a2"
+
+
+def test_session_tool_definitions_come_along_unless_tools_are_dropped(tmp_path):
+    from afterlife.importer import load_sessions, session_experiences
+
+    tools = [{"type": "function", "function": {"name": "ls"}}]
+    log = tmp_path / "log.json"
+    log.write_text(json.dumps({"session_id": "s", "tools": tools, "messages": [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}))
+    session = load_sessions(log, "log")[0]
+    kept, _ = session_experiences(session, tools="keep", max_tool_chars=100, max_chars=10000, source="log")
+    dropped, _ = session_experiences(session, tools="drop", max_tool_chars=100, max_chars=10000, source="log")
+    assert kept[0]["tools"] == tools and "tools" not in dropped[0]

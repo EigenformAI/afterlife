@@ -1,4 +1,6 @@
-from afterlife.evaluator import _mean, _per_memory
+import json
+
+from afterlife.evaluator import _mean, _per_memory, load_probes
 
 
 def test_per_memory_pools_turns_of_one_experience():
@@ -54,3 +56,17 @@ def test_recall_hidden_by_thinking_counts_unfinished_thinking_only():
         {"updated": {"answer": ""}, "updated/no_thinking": {"answer": ""}},
     ]
     assert _recall_hidden_by_thinking(answers) == 1
+
+
+def test_agent_probes_cannot_take_a_shipped_probe_id(tmp_path):
+    custom = [{"id": "reg-arith", "prompt": "custom one"}, {"id": "reg-arith", "prompt": "custom two"},
+              {"prompt": "no id"}, {"id": "bad", "prompt": ["not", "a", "string"]}, "not an object"]
+    (tmp_path / "probes.jsonl").write_text("\n".join(json.dumps(p) for p in custom))
+    probes = load_probes(tmp_path)
+    ids = [p["id"] for p in probes]
+    assert len(ids) == len(set(ids))
+    by_id = {p["id"]: p for p in probes}
+    assert by_id["reg-arith"]["source"] == "regression" and "17 * 23" in by_id["reg-arith"]["prompt"]
+    assert by_id["agent:reg-arith"]["prompt"] == "custom one"
+    assert by_id["agent:reg-arith-2"]["prompt"] == "custom two"
+    assert sum(p["source"] == "agent" for p in probes) == 3  # malformed ones dropped

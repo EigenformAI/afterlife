@@ -63,8 +63,10 @@ Marking turns in a longer conversation:
 }
 ```
 
-`tags`, `kind`, `priority`, `session_id` and `url` are optional. Add
-`"eval_only": true` to keep an experience out of training and use it only to
+`tags`, `kind`, `priority`, `session_id` and `url` are optional. If the
+conversation uses tools, add `"tools"`: the tool definitions you were shown
+(OpenAI-style schemas), so the training prompt matches the one you see.
+Add `"eval_only": true` to keep an experience out of training and use it only to
 check a run, for example the same question asked a different way, to see
 whether what you trained carries over to it. Write
 target turns as the behaviour you want, not as a raw dump of what happened.
@@ -146,12 +148,14 @@ Kept tool results are cut to `--max-tool-chars` (default 2000).
 afterlife preview                      # what would be trained right now, and what is excluded and why
 afterlife methods                      # training methods, their defaults, and what you may tune
 afterlife train --request --method asft [--set learning_rate=1e-4 --set epochs=3] [--note "..."]
-afterlife status                       # is it done yet?
+afterlife status                       # is it done yet? (shows why a request is waiting)
+afterlife retry <request-id>           # queue a failed or interrupted request again, same selection
 ```
 
 Each run trains a **fresh** adapter from the base model on the current
 selection. So whatever is selected at request time is what that adapter
-learns. Earlier runs are not stacked on top.
+learns, minus anything the operator's rules no longer allow when it runs.
+Earlier runs are not stacked on top.
 
 **How much each memory is trained.** By default, each method runs for 3
 passes (`epochs = 3.0`) over the selection, capped by the operator's
@@ -185,7 +189,7 @@ reason.
 afterlife eval --run latest            # loss per trained memory and on held-out data, vs base and current adapter
 afterlife eval --run latest --probes   # side-by-side answers from base / current / updated
 afterlife activate --run <run-id>      # use it from the next session on
-afterlife rollback                     # undo the last switch; repeat to keep going back (or --to base)
+afterlife rollback                     # undo the last switch, even a --to base; repeat to keep going back
 ```
 
 Each eval answers two kinds of prompt with each variant:
@@ -223,3 +227,8 @@ variant, so you can see whether the next you responds differently.
   `trained` (in a finished run that isn't active), `eval-only`, or a
   decision you made. Being selected doesn't guarantee being trained. Duplicates, over-long records and the per-run budget
   can still leave an experience out, and `preview` shows which ones and why.
+- When more is selected than the operator's per-run budget allows, your
+  nominations go first (highest priority first, newest first on ties), then
+  policy picks in the policy's own order. What doesn't fit is left out of that
+  run, and `train --request` warns you before queuing. To make room, nominate
+  fewer, or give your policy a `limit`.

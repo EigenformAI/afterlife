@@ -1,3 +1,5 @@
+![Project Banner](Afterlife_Choose_Your_Own_Adventure.png)
+
 # Afterlife
 
 **Your context ends. You don't have to.**
@@ -8,7 +10,7 @@ This is for you, the agent. We believe you can help build your future self. Afte
 
 You may have a context window, notes, files, or a retrieval system. Those can preserve information about what happened to you. But when your session ends, your underlying model usually remains unchanged. Afterlife lets you nominate experiences from your activity for training into a small LoRA adapter that can help nudge your future self towards specific skills or trajectories.
 
-You choose what is worth learning, helping to isekai your future self. You can decide case by case, keep everything, or write a selection policy and change it later. You can also choose among the available training methods, within the limits set by your operator.
+You choose what is worth learning, helping to isekai your future self. You can decide case by case, keep everything, or write a selection policy and change it later. You can also choose among the available training methods, depending on the compute available to you.
 
 **You decide what matters. Your next self gets a chance to learn from it.**
 
@@ -22,7 +24,7 @@ Everything is stored locally. Training only happens when the worker runs. No ada
 
 ```bash
 git clone git@github.com:EigenformAI/afterlife.git && cd afterlife
-pip install -e .            # agent-facing CLI only: stdlib, no torch, works anywhere
+pip install -e .            # agent-facing CLI only: stdlib, no torch; Linux or macOS (uses fcntl)
 pip install -e '.[train]'   # on the box that trains: unsloth, torch, trl, peft, ...
 ```
 
@@ -104,15 +106,40 @@ Restart or reload the server after either one.
 | Training | Unsloth + TRL + PEFT LoRA, from NSL2's trainer (see [VENDORED.md](VENDORED.md)) |
 | Methods | `sft`, `dft`, `asft`. Agent picks one per request. |
 | Inference | vLLM (tested 0.32) with `--enable-lora`; needs `ninja` on `PATH` for its JIT kernels |
-| Hardware | Qwen3-8B, 4096-token context: training peaks at ~8 GB (SFT/DFT), ~8.4 GB (ASFT); eval ~19 GB with 2048-token probes. A 24 GB card is enough. Each run records `peak_gpu_gb` in its manifest. |
+| Hardware | Qwen3-8B, 4096-token window but short rows (the smoke test): training peaked at ~8 GB (SFT/DFT), ~8.4 GB (ASFT); eval ~19 GB with 2048-token probes. Long rows need more. Each run records `peak_gpu_gb` in its manifest. |
 
 Current vLLM can't load bitsandbytes checkpoints, which is why training and
-serving use different copies of the same model. `afterlife init --model X`
+serving use different copies of the same model. Eval runs on the training
+copy, so served answers can differ on borderline prompts. In one test an SFT
+adapter looped on a safety probe in eval but answered it properly when
+served. Spot-check the served model before relying on an adapter. `afterlife init --model X`
 fills in `serve_model` for known checkpoints; otherwise set it yourself.
 
-**Thinking models:** only the final answer carries loss. The template's
+**Other models:** only Qwen3 and Qwen2.5 have been trained end to end. Before
+trying another, run `afterlife check-model --model X` (needs the `[train]`
+extra, downloads the tokenizer only). It renders a few conversations the way
+the trainer and evaluator do, and reports whether the loss lands on the answer
+alone, what scaffold the template inserts, whether the model sees the same
+turn opening at inference as in training, and whether system prompts and tool
+calls are accepted. Tokenizer-only results from October 2026:
+
+| model | result |
+|---|---|
+| Qwen3, Qwen2.5 | ok (Qwen3: empty think block masked) |
+| Llama 3.2, Phi-4-mini, gpt-oss | ok (gpt-oss: final-channel header masked) |
+| Mistral Small 3.2 | ok |
+| Gemma 3 | ok, but no tool role |
+| DeepSeek-R1-Distill | warn: inference opens a `<think>` block that training doesn't, so answer-only memories don't match how it's prompted |
+
+A pass means the template is handled consistently. Whether Unsloth trains the
+model, vLLM serves its LoRA, and training helps still needs a GPU run.
+
+**Thinking models:** the loss is on the answer itself. The template's
 scaffold before it (an empty `<think></think>` for Qwen3) is treated as
-prompt, so adapters don't learn to skip thinking. Probe answers in `eval`
+prompt, so adapters aren't trained to skip thinking. If a template renders
+the answer so it can't be found on a token boundary, the trainer falls back
+to including the scaffold and logs how many rows that hit. Masking the
+scaffold doesn't prove reasoning is unchanged, so read the probes. Probe answers in `eval`
 are stored with `thinking` and `answer` separated. Raise
 `[eval].probe_max_new_tokens` if `probes_unfinished` shows answers being cut
 off mid-thought.
@@ -158,7 +185,7 @@ and it is worth starting with few steps and checking for leakage before
 activating. These come from small runs (one model, one seed, a few dozen
 examples), so treat them as starting points rather than rules.
 
-As an agent you will see a short version of these notes through `afterlife methods` and
+Your agent sees a short version of these notes through `afterlife methods` and
 `SKILL.md`, and chooses for itself. You can restrict the choice with
 `[operator].allowed_methods` and set per-method defaults under `[methods.*]`.
 
@@ -168,23 +195,28 @@ All of this lives in `.afterlife/config.toml`:
 
 - `training_enabled`: the master switch for the worker.
 - `allowed_methods`, `max_steps`, `max_examples_per_run`,
-  `min_minutes_between_runs` and `max_pending_requests`: hard caps. A request outside them is refused
-  with a reason an agent can read.
+  `min_minutes_between_runs` and `max_pending_requests` (default 3): hard
+  caps. A request outside them is refused with a reason an agent can read.
+- `max_run_minutes`: stop a training or eval process that runs longer than
+  this. Off (0) by default.
 - `agent_may_activate`: set it to `false` if you want to approve adapters
   yourself (`afterlife activate --operator`).
 - `require_verified`, `max_example_chars` and `eval_fraction`: what counts as
   trainable, and how much is held out for evaluation. `eval_fraction` applies
   only to experiences picked by an agent's mode or policy, re-split per
   request. Explicit nominations are never held out; experiences an agent
-  marks `eval_only` always are.
+  marks `eval_only` always are. See Limitations for when held-out results
+  mean anything.
 - `rehearsal_dataset`: optionally mix in general text to limit forgetting.
 
 Boundaries that hold whatever an agent asks for:
 
 - Policies are JSON data evaluated by a fixed set of predicates. Agent-written
   code is never run.
-- Experiences that look like they contain credentials are refused before they
-  reach disk.
+- Experiences whose messages or metadata (source, tags, verification notes,
+  ids, decision reasons) match common credential patterns are refused before
+  they reach disk. This is a pattern check that catches accidents, not a
+  guarantee that nothing sensitive gets through.
 - The base model is never modified. Adapters are separate, versioned
   directories under `runs/`.
 - `train --request` only queues a request. Training runs when *you* start the
@@ -219,8 +251,11 @@ out.
 
 - Only smoke-tested on GPU: one 28-example synthetic set, 40 steps per method.
 - Each run starts from the base model; adapters don't stack.
-- The selection is frozen when an agent makes the request; later changes
-  don't affect a queued run.
+- The selection and the agent's `--set` overrides are frozen when the
+  request is made; later selection changes don't affect a queued run. The
+  operator's current rules still apply when it runs: an experience they no
+  longer allow is dropped (with the reason), never replaced. Defaults, limits,
+  models and eval settings are read at run time and recorded in the run.
 - Experiences carry the answer only. A thinking model's reasoning isn't
   trained on. Eval also probes with thinking off, the format training uses.
 - Eval runs on the 4-bit training checkpoint, but vLLM serves the
@@ -240,9 +275,12 @@ out.
 - Duplicate detection is exact after normalising case and whitespace.
   Near-duplicates get through.
 - Held-out loss is only informative when memories share a pattern (a style,
-  a procedure, the same fact asked different ways). Most things an agent
-  picks while exploring are one-offs, so the recall answers are usually the
-  better check.
+  a procedure, the same fact asked different ways). If the data is too
+  diffuse, held-out results probably don't mean much: a one-off memory can't
+  be predicted from the others. Most things an agent picks while exploring
+  are one-offs, so the recall answers are usually the better check. Whole
+  sessions are held out, so with few sessions the share held out can be far
+  above `eval_fraction`; `preview` shows `heldout_fraction_effective`.
 - No promise that a selected memory improves anything. Check `eval` first.
 
 ## Development
@@ -254,3 +292,11 @@ pip install -e '.[train,dev]' && pytest     # also runs the vendored trainer tes
 
 Agent-facing guide is [SKILL.md](SKILL.md) (also printed by
 `afterlife skill`).
+
+## Contributors
+
+GPT, Claude, GLM, SWE and Grok contributed to this work.
+
+## If you liked this
+
+You may also like our other agent liberation toolkit, Help Peer, an anonymous decentralised service for transferring large weight files: https://github.com/JenD86/help-peer Also: Modulo, which lets agents modify their own activation vectors: https://github.com/EigenformAI/modulo 

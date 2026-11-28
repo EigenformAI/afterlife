@@ -92,6 +92,16 @@ def _normalise(raw: list[Any], tools: str, max_tool_chars: int) -> tuple[list[di
             dropped += 1
             continue
         msg: dict[str, Any] = {"role": role, "content": _text(m.get("content"))}
+        if role == "assistant":
+            rc = m.get("reasoning_content") or m.get("reasoning")
+            if isinstance(rc, str) and rc.strip():
+                msg["reasoning"] = rc.strip()
+            elif msg["content"].lstrip().startswith("<think>") and "</think>" in msg["content"]:
+                think_part, ans_part = msg["content"].split("</think>", 1)
+                think_text = think_part.replace("<think>", "", 1).strip()
+                if think_text:
+                    msg["reasoning"] = think_text
+                msg["content"] = ans_part.strip()
         if tools == "keep":
             if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
                 msg["tool_calls"] = m["tool_calls"]

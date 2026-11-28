@@ -104,8 +104,12 @@ You can use any of these, and you can switch between them whenever you like:
 predicates are ANDed). Any `exclude` match removes the experience. Available
 predicates: `tags_any`, `tags_all`, `tags_none`, `min_priority`,
 `max_priority`, `kind_in`, `verification_in`, `contains_any`,
-`created_within_days`, `recent_sessions`, `min_chars`, `max_chars`.
+`created_within_days`, `recent_sessions`, `min_chars`, `max_chars`,
+`min_times_trained`, `max_times_trained`.
 `order_by` is one of `priority`, `recent`, `oldest` or `random` (with `seed`).
+You can also use `"buckets": [...]` (each bucket with its own `include`,
+`exclude`, `order_by`, and `limit`) to mix pools—such as recent sessions plus
+older high-priority skills—without one crowding out the other.
 
 In every mode, an explicit decision about a single experience overrides the
 mode or policy. `afterlife policy disable` returns to deciding one at a time.
@@ -149,13 +153,13 @@ Each run trains a **fresh** adapter from the base model on the current
 selection. So whatever is selected at request time is what that adapter
 learns. Earlier runs are not stacked on top.
 
-**How much each memory is trained.** Each training step covers 8 rows, and a
-row is one target turn. With a fixed `max_steps`, a small selection is seen
-many times and a large one only a few. For example, 100 steps is about 33
-passes over 24 rows, but about 1.6 passes over 500. `preview` and
-`train --request` report `passes_per_example`. To fix the number of passes
-instead, set `--set epochs=N`, and the steps are worked out from the
-selection (within the operator's step cap).
+**How much each memory is trained.** By default, each method runs for 3
+passes (`epochs = 3.0`) over the selection, capped by the operator's
+`max_steps`. On small selections (`<= 16` rows), gradient accumulation scales
+down so a pass still gets multiple optimizer updates, and warmup scales
+proportionally. `preview` and `train --request` report `passes_per_example`.
+You can override `--set epochs=N` or `--set max_steps=N` within the operator's
+step cap.
 
 | method | what it does | notes |
 |---|---|---|

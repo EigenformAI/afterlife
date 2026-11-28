@@ -43,3 +43,14 @@ def test_sample_recall_rows_spreads_across_distinct_experiences():
     ]
     sampled = _sample_recall_rows(rows, 5)
     assert [r["experience_id"] for r in sampled] == ["e0", "e2", "e4", "e6", "e8"]
+
+
+def test_recall_hidden_by_thinking_counts_unfinished_thinking_only():
+    from afterlife.evaluator import _recall_hidden_by_thinking
+
+    answers = [
+        {"updated": {"answer": ""}, "updated/no_thinking": {"answer": "42"}},
+        {"updated": {"answer": "42"}, "updated/no_thinking": {"answer": "42"}},
+        {"updated": {"answer": ""}, "updated/no_thinking": {"answer": ""}},
+    ]
+    assert _recall_hidden_by_thinking(answers) == 1

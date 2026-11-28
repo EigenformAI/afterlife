@@ -159,11 +159,21 @@ def _sample_recall_rows(train_rows: list[dict[str, Any]], limit: int) -> list[di
     return [distinct[(i * len(distinct)) // limit] for i in range(limit)]
 
 
+def _recall_hidden_by_thinking(recall_answers: list[dict[str, Any]]) -> int:
+    """Count recall prompts that failed to finish with thinking on yet answered under /no_thinking."""
+    return sum(
+        1
+        for a in recall_answers
+        if a.get("updated", {}).get("answer") == ""
+        and bool(a.get("updated/no_thinking", {}).get("answer"))
+    )
+
+
 def evaluate_run(run_dir: Path) -> dict[str, Any]:
     from contextlib import nullcontext
 
+    from unsloth import FastLanguageModel  # import unsloth before peft/transformers
     from peft import PeftModel
-    from unsloth import FastLanguageModel
 
     from afterlife.config import load_config
     from afterlife.trainer.qlora import _load_base_model
@@ -252,6 +262,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             key: sum(1 for a in recall_answers if a.get(key, {}).get("answer") == "")
             for key in answer_keys
         },
+        "recall_hidden_by_thinking": _recall_hidden_by_thinking(recall_answers) if len(modes) > 1 else 0,
         "probe_max_new_tokens": eval_cfg.probe_max_new_tokens,
         "probed_without_thinking": len(modes) > 1,
         # The 4-bit training checkpoint is what's evaluated; vLLM serves the

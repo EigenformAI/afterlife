@@ -18,7 +18,7 @@ from afterlife import __version__
 from afterlife.config import DEFAULT_BASE_MODEL, ConfigError, render_default_config
 from afterlife.policies import PolicyError, current_strategy, set_strategy, validate_policy
 from afterlife.recipes import (
-    RecipeError, describe_methods, parse_param, resolve_recipe, rows_per_pass,
+    RecipeError, describe_methods, parse_param, rehearsal_rows_per_pass, resolve_recipe,
 )
 from afterlife.schemas import ValidationError, build_decision, build_experience, embedded_decision
 from afterlife.selection import build_training_set, select
@@ -269,21 +269,25 @@ def cmd_preview(args: argparse.Namespace) -> dict[str, Any]:
         key = r.split(":")[0] if not r.startswith("duplicate") else "duplicate"
         reasons[key] = reasons.get(key, 0) + 1
     config = store.config()
-    rows = rows_per_pass(config, ts["counts"]["train_rows"])
+    mem_rows = ts["counts"]["train_rows"]
+    reh_rows = rehearsal_rows_per_pass(config, mem_rows)
     passes = {}
     for m in config.operator.allowed_methods:
         try:
-            passes[m] = resolve_recipe(config, m, {}, train_rows=rows).get("passes_per_example")
+            passes[m] = resolve_recipe(config, m, {}, train_rows=mem_rows, rehearsal_rows=reh_rows).get("passes_per_example")
         except RecipeError as exc:
             passes[m] = str(exc)
-    return {"mode": ts["mode"], "policy_hash": ts["policy_hash"], "counts": ts["counts"],
-            "passes_per_example_at_default_steps": passes,
-            "excluded_by_reason": reasons,
-            "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
-            "note": "Held-out experiences are used for eval, not trained. Experiences you mark "
-                    "eval_only are always held out; nominated ones never are. Others picked by "
-                    "the mode or policy are split afresh for each request, so this list can differ "
-                    "from the one a request gets."}
+    out = {"mode": ts["mode"], "policy_hash": ts["policy_hash"], "counts": ts["counts"],
+           "passes_per_example_at_default_steps": passes,
+           "excluded_by_reason": reasons,
+           "heldout_ids": [e["experience_id"] for e in ts["heldout"]],
+           "note": "Held-out experiences are used for eval, not trained. Experiences you mark "
+                   "eval_only are always held out; nominated ones never are. Others picked by "
+                   "the mode or policy are split afresh for each request, so this list can differ "
+                   "from the one a request gets."}
+    if reh_rows:
+        out["rehearsal_rows_per_epoch"] = reh_rows
+    return out
 
 
 def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
@@ -308,7 +312,8 @@ def cmd_train(args: argparse.Namespace) -> dict[str, Any]:
         try:
             overrides = dict(parse_param(p) for p in args.set or [])
             recipe = resolve_recipe(config, args.method, overrides,
-                                    train_rows=rows_per_pass(config, ts["counts"]["train_rows"]))
+                                    train_rows=ts["counts"]["train_rows"],
+                                    rehearsal_rows=rehearsal_rows_per_pass(config, ts["counts"]["train_rows"]))
         except RecipeError as exc:
             raise CliError(str(exc), EXIT_REFUSED if "operator" in str(exc) else EXIT_INPUT) from exc
         request = {

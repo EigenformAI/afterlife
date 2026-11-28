@@ -104,3 +104,17 @@ def test_import_skips_tool_call_turns_as_targets(home, cli, tmp_path):
     ]
     code, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
     assert code == 0 and out["added"] == [] and out["exchanges_without_answer"] == 1
+
+
+def test_import_preserves_reasoning_content_and_inline_think(home, cli, tmp_path):
+    session = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning_content": "step 1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "<think>step 2</think>\na2"},
+    ]
+    code, out = cli("import", "--file", _write(tmp_path, {"messages": session}))
+    assert code == 0 and len(out["added"]) == 2
+    first, second = (_messages(home, e) for e in out["added"])
+    assert first[-1]["reasoning"] == "step 1" and first[-1]["content"] == "a1"
+    assert second[-1]["reasoning"] == "step 2" and second[-1]["content"] == "a2"

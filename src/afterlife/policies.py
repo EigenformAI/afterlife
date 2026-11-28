@@ -130,6 +130,16 @@ def _p_max_chars(v: int, _: Context) -> Predicate:
     return lambda e: e["chars"] <= v
 
 
+def _p_min_times_trained(v: int, ctx: Context) -> Predicate:
+    counts = ctx["trained_counts"]
+    return lambda e: counts.get(e["experience_id"], 0) >= v
+
+
+def _p_max_times_trained(v: int, ctx: Context) -> Predicate:
+    counts = ctx["trained_counts"]
+    return lambda e: counts.get(e["experience_id"], 0) <= v
+
+
 PREDICATES: dict[str, tuple[Callable[[str, Any], Any], Callable[[Any, Context], Predicate]]] = {
     "tags_any": (_str_list, _p_tags_any),
     "tags_all": (_str_list, _p_tags_all),
@@ -143,6 +153,8 @@ PREDICATES: dict[str, tuple[Callable[[str, Any], Any], Callable[[Any, Context], 
     "recent_sessions": (lambda n, v: _int(n, v, 1, MAX_LIMIT), _p_recent_sessions),
     "min_chars": (lambda n, v: _int(n, v, 0, 10**7), _p_min_chars),
     "max_chars": (lambda n, v: _int(n, v, 0, 10**7), _p_max_chars),
+    "min_times_trained": (lambda n, v: _int(n, v, 0, MAX_LIMIT), _p_min_times_trained),
+    "max_times_trained": (lambda n, v: _int(n, v, 0, MAX_LIMIT), _p_max_times_trained),
 }
 
 
@@ -166,30 +178,54 @@ def _validate_clauses(name: str, clauses: Any) -> list[dict[str, Any]]:
     return out
 
 
-def validate_policy(policy: Any) -> dict[str, Any]:
+def _validate_bucket(policy: Any, prefix: str = "") -> dict[str, Any]:
     if not isinstance(policy, dict):
-        raise PolicyError("policy must be a JSON object")
+        raise PolicyError(f"{prefix}policy must be a JSON object")
     allowed = {"name", "description", "include", "exclude", "order_by", "limit", "seed"}
     unknown = sorted(set(policy) - allowed)
     if unknown:
-        raise PolicyError(f"unknown policy keys: {', '.join(unknown)}")
+        raise PolicyError(f"unknown {prefix}policy keys: {', '.join(unknown)}")
     order_by = policy.get("order_by", "priority")
     if order_by not in ORDER_BY:
         raise PolicyError(f"order_by must be one of {ORDER_BY}")
     norm: dict[str, Any] = {
-        "include": _validate_clauses("include", policy.get("include")),
-        "exclude": _validate_clauses("exclude", policy.get("exclude")),
+        "include": _validate_clauses(f"{prefix}include", policy.get("include")),
+        "exclude": _validate_clauses(f"{prefix}exclude", policy.get("exclude")),
         "order_by": order_by,
+    }
+    for key in ("name", "description"):
+        if key in policy:
+            if not isinstance(policy[key], str):
+                raise PolicyError(f"{prefix}{key} must be a string")
+            norm[key] = policy[key]
+    if "limit" in policy:
+        norm["limit"] = _int(f"{prefix}limit", policy["limit"], 1, MAX_LIMIT)
+    if "seed" in policy:
+        norm["seed"] = _int(f"{prefix}seed", policy["seed"], 0, 2**31)
+    return norm
+
+
+def validate_policy(policy: Any) -> dict[str, Any]:
+    if not isinstance(policy, dict):
+        raise PolicyError("policy must be a JSON object")
+    if "buckets" not in policy:
+        return _validate_bucket(policy)
+    allowed = {"name", "description", "exclude", "buckets"}
+    unknown = sorted(set(policy) - allowed)
+    if unknown:
+        raise PolicyError(f"unknown policy keys with 'buckets': {', '.join(unknown)}")
+    buckets = policy["buckets"]
+    if not isinstance(buckets, list) or not buckets:
+        raise PolicyError("buckets must be a non-empty list of policy objects")
+    norm: dict[str, Any] = {
+        "buckets": [_validate_bucket(b, prefix=f"buckets[{i}].") for i, b in enumerate(buckets)],
+        "exclude": _validate_clauses("exclude", policy.get("exclude")),
     }
     for key in ("name", "description"):
         if key in policy:
             if not isinstance(policy[key], str):
                 raise PolicyError(f"{key} must be a string")
             norm[key] = policy[key]
-    if "limit" in policy:
-        norm["limit"] = _int("limit", policy["limit"], 1, MAX_LIMIT)
-    if "seed" in policy:
-        norm["seed"] = _int("seed", policy["seed"], 0, 2**31)
     return norm
 
 
@@ -197,13 +233,19 @@ def policy_hash(policy: dict[str, Any]) -> str:
     return sha256_json(policy)[:12]
 
 
-def _context(experiences: list[dict[str, Any]]) -> Context:
+def _context(
+    experiences: list[dict[str, Any]], trained_counts: dict[str, int] | None = None
+) -> Context:
     sessions: list[str] = []
     for e in sorted(experiences, key=lambda e: e["created_at"], reverse=True):
         sid = e["source"].get("session_id")
         if sid and sid not in sessions:
             sessions.append(sid)
-    return {"now": datetime.now(timezone.utc), "sessions_newest_first": sessions}
+    return {
+        "now": datetime.now(timezone.utc),
+        "sessions_newest_first": sessions,
+        "trained_counts": trained_counts or {},
+    }
 
 
 def _compile(clauses: list[dict[str, Any]], ctx: Context) -> list[list[tuple[str, Predicate]]]:
@@ -228,18 +270,11 @@ def order_experiences(
     raise PolicyError(f"unknown order_by {order_by!r}")
 
 
-def evaluate_policy(
-    policy: dict[str, Any], experiences: list[dict[str, Any]], pool: list[dict[str, Any]] | None = None
+def _evaluate_bucket(
+    bucket: dict[str, Any], experiences: list[dict[str, Any]], ctx: Context
 ) -> tuple[list[str], dict[str, str]]:
-    """Apply a validated policy. Returns (selected ids in order, {excluded id: reason}).
-
-    ``pool`` is every stored experience: windows like recent_sessions count
-    sessions across all of it, even though only ``experiences`` (the ones the
-    agent hasn't decided about) are being selected from.
-    """
-    ctx = _context(pool if pool is not None else experiences)
-    include = _compile(policy["include"], ctx)
-    exclude = _compile(policy["exclude"], ctx)
+    include = _compile(bucket["include"], ctx)
+    exclude = _compile(bucket["exclude"], ctx)
     passed, excluded = [], {}
     for e in experiences:
         hit = next(
@@ -252,13 +287,58 @@ def evaluate_policy(
             excluded[e["experience_id"]] = "policy: no include clause matched"
             continue
         passed.append(e)
-    ordered = order_experiences(passed, policy["order_by"], policy.get("seed", 0))
-    limit = policy.get("limit")
+    ordered = order_experiences(passed, bucket["order_by"], bucket.get("seed", 0))
+    limit = bucket.get("limit")
     if limit is not None:
         for e in ordered[limit:]:
             excluded[e["experience_id"]] = f"policy limit {limit}"
         ordered = ordered[:limit]
     return [e["experience_id"] for e in ordered], excluded
+
+
+def evaluate_policy(
+    policy: dict[str, Any],
+    experiences: list[dict[str, Any]],
+    pool: list[dict[str, Any]] | None = None,
+    trained_counts: dict[str, int] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Apply a validated policy. Returns (selected ids in order, {excluded id: reason}).
+
+    ``pool`` is every stored experience: windows like recent_sessions count
+    sessions across all of it, even though only ``experiences`` (the ones the
+    agent hasn't decided about) are being selected from.
+    """
+    ctx = _context(pool if pool is not None else experiences, trained_counts=trained_counts)
+    if "buckets" not in policy:
+        return _evaluate_bucket(policy, experiences, ctx)
+
+    global_exclude = _compile(policy.get("exclude", []), ctx)
+    excluded: dict[str, str] = {}
+    remaining = []
+    for e in experiences:
+        hit = next(
+            (f"exclude[{i}]" for i, c in enumerate(global_exclude) if all(p(e) for _, p in c)), None
+        )
+        if hit:
+            excluded[e["experience_id"]] = f"policy {hit} matched"
+        else:
+            remaining.append(e)
+
+    selected: list[str] = []
+    seen: set[str] = set()
+    bucket_excluded: dict[str, str] = {}
+    for bucket in policy["buckets"]:
+        candidates = [e for e in remaining if e["experience_id"] not in seen]
+        ids, b_excl = _evaluate_bucket(bucket, candidates, ctx)
+        selected.extend(ids)
+        seen.update(ids)
+        bucket_excluded.update(b_excl)
+
+    for e in remaining:
+        eid = e["experience_id"]
+        if eid not in seen:
+            excluded[eid] = bucket_excluded.get(eid, "policy: no bucket matched")
+    return selected, excluded
 
 
 # -- strategy state ----------------------------------------------------------

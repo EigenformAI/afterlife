@@ -175,6 +175,25 @@ def test_target_turn_cannot_have_tool_calls():
         })
 
 
+def test_reasoning_is_validated_and_forwarded_to_trainer_rows():
+    with pytest.raises(ValidationError, match="only assistant turns can have reasoning"):
+        build_experience({
+            "messages": [
+                {"role": "user", "content": "hi", "reasoning": "nope"},
+                {"role": "assistant", "content": "hello"},
+            ]
+        })
+
+    exp = build_experience({
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "reasoning": "greet politely"},
+        ]
+    })
+    [row] = to_trainer_rows(exp)
+    assert row["reasoning"] == "greet politely"
+
+
 @pytest.mark.parametrize("payload, message", [
     ({"messages": []}, "non-empty list"),
     ({"messages": [{"role": "assistant", "content": "x"}]}, "user turn"),

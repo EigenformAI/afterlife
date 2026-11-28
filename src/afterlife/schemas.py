@@ -51,6 +51,8 @@ def messages_text(messages: list[dict[str, Any]]) -> str:
     parts = []
     for m in messages:
         parts.append(str(m.get("content", "")))
+        if m.get("reasoning"):
+            parts.append(str(m["reasoning"]))
         if m.get("tool_calls"):
             parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
     return "\n".join(parts)
@@ -69,6 +71,11 @@ def check_messages(messages: Any) -> list[str]:
             problems.append(f"messages[{i}].role must be one of {sorted(ROLES)}")
         if not isinstance(m.get("content"), str):
             problems.append(f"messages[{i}].content must be a string")
+        if "reasoning" in m:
+            if not isinstance(m["reasoning"], str):
+                problems.append(f"messages[{i}].reasoning must be a string")
+            elif m.get("role") != "assistant":
+                problems.append(f"messages[{i}]: only assistant turns can have reasoning")
         if "tool_calls" in m and (m.get("role") != "assistant" or not isinstance(m["tool_calls"], list)):
             problems.append(f"messages[{i}].tool_calls must be a list on an assistant turn")
         if "train" in m and not isinstance(m["train"], bool):
@@ -112,6 +119,8 @@ def dedup_key(messages: list[dict[str, Any]]) -> str:
         for extra in MESSAGE_EXTRAS:
             if extra in m:
                 entry[extra] = m[extra]
+        if m.get("reasoning"):
+            entry["reasoning"] = " ".join(unicodedata.normalize("NFKC", m["reasoning"]).lower().split())
         if m.get("train") is True:
             entry["train"] = True
         norm.append(entry)

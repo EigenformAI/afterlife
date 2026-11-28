@@ -28,8 +28,19 @@ from afterlife.store import Store
 EXCLUDING_DECISIONS = {"reject", "defer", "external-memory-only"}
 
 
+def _trained_counts(store: Store) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for run in store.runs():
+        if run.get("status") != "ready":
+            continue
+        sel = store.read_json(store.run_dir(run["run_id"]) / "selection.json", {})
+        for eid in sel.get("train_ids", []):
+            counts[eid] = counts.get(eid, 0) + 1
+    return counts
+
+
 def select(store: Store, strategy: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Apply decisions and the current strategy. Pure w.r.t. the store contents."""
+    """Apply decisions and the current strategy. Pure w.t. the store contents."""
     strategy = strategy or current_strategy(store)
     experiences = store.experiences()
     latest = store.latest_decisions()
@@ -54,7 +65,9 @@ def select(store: Store, strategy: dict[str, Any] | None = None) -> dict[str, An
     elif mode == "all":
         auto = order_experiences(undecided, "priority")
     else:
-        ids, policy_excluded = evaluate_policy(strategy["policy"], undecided, experiences)
+        ids, policy_excluded = evaluate_policy(
+            strategy["policy"], undecided, experiences, trained_counts=_trained_counts(store)
+        )
         excluded.update(policy_excluded)
         by_id = {e["experience_id"]: e for e in undecided}
         auto = [by_id[i] for i in ids]
@@ -164,6 +177,8 @@ def to_trainer_rows(experience: dict[str, Any]) -> list[dict[str, Any]]:
         context = [{k: m[k] for k in ("role", "content", *MESSAGE_EXTRAS) if k in m} for m in messages[:i]]
         row = {"success": True, "messages": context, "raw_response": messages[i]["content"],
                "experience_id": experience["experience_id"], "turn": i}
+        if messages[i].get("reasoning"):
+            row["reasoning"] = messages[i]["reasoning"]
         if len(context) == 1 and context[0]["role"] == "user":
             row["prompt"] = context[0]["content"]
         rows.append(row)

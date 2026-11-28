@@ -38,6 +38,53 @@ def test_num_train_epochs_is_not_tunable():
 def test_request_and_preview_report_passes(home, cli, write_json):
     cli("nominate", "--file", write_json([experience(f"e{i}", session=f"s{i}") for i in range(16)]))
     _, out = cli("preview")
-    assert out["passes_per_example_at_default_steps"]["asft"] == 50.0  # 100 steps, 2 steps per pass
+    assert out["passes_per_example_at_default_steps"]["asft"] == 3.0  # default epochs=3.0
     _, out = cli("train", "--request", "--method", "asft", "--set", "epochs=3")
-    assert out["recipe"]["params"]["max_steps"] == 6 and out["recipe"]["passes_per_example"] == 3.0
+    assert out["recipe"]["params"]["max_steps"] == 12 and out["recipe"]["passes_per_example"] == 3.0
+    assert out["recipe"]["params"]["gradient_accumulation_steps"] == 2
+    assert out["recipe"]["params"]["warmup_steps"] == 1
+
+
+def test_tiny_selection_scales_grad_accum_and_warmup(home):
+    config = Store(home).config()
+    recipe = resolve_recipe(config, "sft", {}, train_rows=4)
+    kwargs = train_sft_kwargs(config, recipe)
+    assert recipe["params"]["max_steps"] == 6  # 4 rows / (bs=2 * ga=1) = 2 steps/pass * 3 epochs
+    assert kwargs["gradient_accumulation_steps"] == 1
+    assert kwargs["warmup_steps"] == 1
+
+    # Explicit max_steps override works even when config defaults to epochs
+    fixed = resolve_recipe(config, "sft", {"max_steps": 40}, train_rows=24)
+    assert fixed["params"]["max_steps"] == 40 and fixed["params"]["warmup_steps"] == 4
+
+
+def test_rehearsal_scales_steps_without_hiding_memory_row_count(home, cli, write_json):
+    cfg = home / "config.toml"
+    cfg.write_text(
+        cfg.read_text()
+        .replace('rehearsal_dataset = ""', 'rehearsal_dataset = "wikitext"')
+        .replace("rehearsal_rows_per_epoch = 0", "rehearsal_rows_per_epoch = 16")
+    )
+    cli("nominate", "--file", write_json([experience(f"e{i}", session=f"s{i}") for i in range(8)]))
+    _, prev = cli("preview")
+    assert prev["counts"]["train_rows"] == 8
+    assert prev["rehearsal_rows_per_epoch"] == 16
+    assert prev["passes_per_example_at_default_steps"]["asft"] == 3.0
+
+    _, req = cli("train", "--request", "--method", "asft")
+    assert req["recipe"]["train_rows"] == 8
+    assert req["recipe"]["rehearsal_rows"] == 16
+    assert req["recipe"]["params"]["max_steps"] == 9  # 8+16=24 rows -> 3 steps/pass * 3 epochs
+
+
+def test_rehearsal_fraction_computes_ratio_of_total(home):
+    from afterlife.recipes import rehearsal_rows_per_pass
+
+    cfg = home / "config.toml"
+    cfg.write_text(cfg.read_text().replace('rehearsal_dataset = ""', 'rehearsal_dataset = "wikitext"'))
+    config = Store(home).config()
+    reh = rehearsal_rows_per_pass(config, train_rows=85)
+    assert reh == 15  # 15 / (85 + 15) = 0.15
+    recipe = resolve_recipe(config, "sft", {}, train_rows=85, rehearsal_rows=reh)
+    assert recipe["rehearsal_rows"] == 15
+    assert train_sft_kwargs(config, recipe)["rehearsal_rows_per_epoch"] == 15
